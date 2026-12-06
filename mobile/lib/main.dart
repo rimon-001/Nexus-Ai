@@ -1,0 +1,306 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+
+void main() {
+  runApp(const NexusApp());
+}
+
+class NexusApp extends StatelessWidget {
+  const NexusApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'NEXUS AI',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF00E5FF),
+          brightness: Brightness.dark,
+        ),
+        useMaterial3: true,
+      ),
+      home: const NexusDashboard(),
+    );
+  }
+}
+
+class NexusDashboard extends StatefulWidget {
+  const NexusDashboard({super.key});
+
+  @override
+  State<NexusDashboard> createState() => _NexusDashboardState();
+}
+
+class _NexusDashboardState extends State<NexusDashboard> {
+  // Use http://10.0.2.2:8000/api/v1 if running on an Android Emulator
+  static const String baseUrl = 'http://127.0.0.1:8000/api/v1';
+
+  final TextEditingController _controller = TextEditingController();
+  bool _loading = false;
+  String? _error;
+  List<dynamic> _tasks = [];
+  Map<String, dynamic>? _selectedTask;
+  List<dynamic> _selectedSteps = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchTasks();
+  }
+
+  Future<void> _fetchTasks() async {
+    try {
+      final res = await http.get(Uri.parse('$baseUrl/tasks'));
+      if (res.statusCode == 200) {
+        setState(() {
+          _tasks = jsonDecode(res.body) as List<dynamic>;
+          _error = null;
+        });
+      }
+    } catch (e) {
+      setState(() => _error = 'Cannot reach backend at $baseUrl');
+    }
+  }
+
+  Future<void> _submitAndPlan() async {
+    final text = _controller.text.trim();
+    if (text.isEmpty) return;
+
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      // 1. Create task
+      final createRes = await http.post(
+        Uri.parse('$baseUrl/tasks'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'instruction': text,
+          'input_mode': 'text',
+          'execution_mode': 'supervised',
+        }),
+      );
+      if (createRes.statusCode != 202) {
+        throw Exception('Create failed: ${createRes.body}');
+      }
+      final created = jsonDecode(createRes.body) as Map<String, dynamic>;
+      final taskId = created['task_id'] as String;
+
+      // 2. Plan task via Gemini
+      final planRes = await http.post(Uri.parse('$baseUrl/tasks/$taskId/plan'));
+      if (planRes.statusCode != 200) {
+        throw Exception('Plan failed: ${planRes.body}');
+      }
+      final planned = jsonDecode(planRes.body) as Map<String, dynamic>;
+
+      _controller.clear();
+      await _selectTask(planned);
+      await _fetchTasks();
+    } catch (e) {
+      setState(() => _error = e.toString());
+    } finally {
+      setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _selectTask(Map<String, dynamic> task) async {
+    final taskId = task['task_id'] as String;
+    setState(() {
+      _selectedTask = task;
+      _selectedSteps = [];
+    });
+
+    try {
+      final res = await http.get(Uri.parse('$baseUrl/tasks/$taskId/steps'));
+      if (res.statusCode == 200) {
+        setState(() {
+          _selectedSteps = jsonDecode(res.body) as List<dynamic>;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _decide(String action) async {
+    if (_selectedTask == null) return;
+    final taskId = _selectedTask!['task_id'] as String;
+
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      final res = await http.post(Uri.parse('$baseUrl/tasks/$taskId/$action'));
+      if (res.statusCode != 200) {
+        throw Exception('$action failed: ${res.body}');
+      }
+      final updated = jsonDecode(res.body) as Map<String, dynamic>;
+      await _selectTask(updated);
+      await _fetchTasks();
+    } catch (e) {
+      setState(() => _error = e.toString());
+    } finally {
+      setState(() => _loading = false);
+    }
+  }
+
+  Color _statusColor(String status) {
+    switch (status) {
+      case 'completed':
+        return Colors.greenAccent;
+      case 'awaiting_approval':
+        return Colors.amberAccent;
+      case 'failed':
+      case 'cancelled':
+        return Colors.redAccent;
+      default:
+        return Colors.cyanAccent;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = _selectedTask?['status']?.toString() ?? '';
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('NEXUS AI — Agent Core v0.1'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: _fetchTasks,
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            // Input bar
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _controller,
+                    enabled: !_loading,
+                    onSubmitted: (_) => _submitAndPlan(),
+                    decoration: const InputDecoration(
+                      hintText: 'e.g. Create a file named todo.txt with "Buy milk"',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                FilledButton.icon(
+                  onPressed: _loading ? null : _submitAndPlan,
+                  icon: _loading
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.send),
+                  label: const Text('Plan'),
+                ),
+              ],
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 12),
+              Text(_error!, style: const TextStyle(color: Colors.redAccent)),
+            ],
+            const SizedBox(height: 16),
+
+            // Selected Task & Approval Card
+            if (_selectedTask != null)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _selectedTask!['objective'] ?? 'No objective yet',
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                          ),
+                          Chip(
+                            label: Text(status.toUpperCase()),
+                            side: BorderSide(color: _statusColor(status)),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      ..._selectedSteps.map(
+                        (s) => ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.build_circle_outlined),
+                          title: Text('${s['tool_id']} — ${s['description']}'),
+                          subtitle: Text(
+                            'Risk: ${s['risk_level']} | Status: ${s['status']} | Verified: ${s['verification_status'] ?? 'pending'}',
+                          ),
+                        ),
+                      ),
+                      if (status == 'awaiting_approval') ...[
+                        const SizedBox(height: 12),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: _loading ? null : () => _decide('reject'),
+                              icon: const Icon(Icons.close, color: Colors.redAccent),
+                              label: const Text('Reject'),
+                            ),
+                            const SizedBox(width: 12),
+                            FilledButton.icon(
+                              onPressed: _loading ? null : () => _decide('approve'),
+                              icon: const Icon(Icons.check),
+                              label: const Text('Approve & Execute'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+
+            const SizedBox(height: 16),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Text('Recent Tasks', style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
+            const SizedBox(height: 8),
+
+            // Task History List
+            Expanded(
+              child: ListView.builder(
+                itemCount: _tasks.length,
+                itemBuilder: (context, i) {
+                  final t = _tasks[i] as Map<String, dynamic>;
+                  final st = t['status'].toString();
+                  return ListTile(
+                    title: Text(t['objective'] ?? t['task_id']),
+                    subtitle: Text(t['task_id']),
+                    trailing: Text(
+                      st,
+                      style: TextStyle(color: _statusColor(st), fontWeight: FontWeight.bold),
+                    ),
+                    onTap: () => _selectTask(t),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
