@@ -1,6 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.responder import synthesize_reply
 from app.core.config import settings
 from app.core.state_machine import validate_task_transition
 from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
@@ -21,6 +22,7 @@ async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
 
     succeeded = 0
     failed = 0
+    step_outputs = []
 
     for step in steps:
         tool = tool_registry.get(step.tool_id)
@@ -54,6 +56,14 @@ async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
             step.error_code = exec_result.error_code or "VERIFICATION_FAILED"
             failed += 1
 
+        step_outputs.append(
+            {
+                "tool_id": step.tool_id,
+                "status": step.status,
+                "output": exec_result.data,
+            }
+        )
+
         db.add(
             TaskEvent(
                 task_id=task.id,
@@ -84,12 +94,19 @@ async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
     task.status = final_status.value
     task.completed_at = utc_now()
 
+    reply = await synthesize_reply(
+        objective=getattr(task, "objective", "") or "",
+        language=getattr(task, "language", "en_US") or "en_US",
+        status=final_status.value,
+        step_outputs=step_outputs,
+    )
+
     db.add(
         TaskEvent(
             task_id=task.id,
             event_type=f"task.{final_status.value}",
             actor="execution_engine",
-            details_json={"succeeded": succeeded, "failed": failed},
+            details_json={"succeeded": succeeded, "failed": failed, "reply": reply},
         )
     )
     await db.commit()

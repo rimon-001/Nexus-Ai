@@ -227,9 +227,9 @@ class _NexusDashboardState extends State<NexusDashboard> {
       await _fetchTasks();
 
       if (planned['status'] == 'completed') {
-        final outputs = _extractOutputs();
-        if (outputs.isNotEmpty && outputs.first['data']['content'] != null) {
-          await _speak('Done. File content: ${outputs.first['data']['content']}');
+        final reply = _extractReply();
+        if (reply != null) {
+          await _speak(reply);
         } else {
           await _speak('Task completed automatically.');
         }
@@ -288,6 +288,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
       if (action == 'approve') {
         final outputs = _extractOutputs();
+    final reply = _extractReply();
         for (final o in outputs) {
           final clientAction = o['data']['client_action'];
           if (clientAction is Map && clientAction['uri'] != null) {
@@ -295,8 +296,9 @@ class _NexusDashboardState extends State<NexusDashboard> {
             await launchUrl(uri, mode: LaunchMode.externalApplication);
           }
         }
-        if (outputs.isNotEmpty && outputs.first['data']['content'] != null) {
-          await _speak('${outputs.first['data']['content']}');
+        final reply = _extractReply();
+        if (reply != null) {
+          await _speak(reply);
         } else {
           await _speak('Task completed and verified.');
         }
@@ -322,6 +324,17 @@ class _NexusDashboardState extends State<NexusDashboard> {
       default:
         return Colors.cyanAccent;
     }
+  }
+
+  String? _extractReply() {
+    for (final e in _selectedEvents.reversed) {
+      final details = e['details'] as Map<String, dynamic>? ?? {};
+      final reply = details['reply'];
+      if (reply is String && reply.trim().isNotEmpty) {
+        return reply.trim();
+      }
+    }
+    return null;
   }
 
   List<dynamic> _extractOutputs() {
@@ -444,6 +457,19 @@ class _NexusDashboardState extends State<NexusDashboard> {
                             ),
                           ],
                         ),
+                        if (reply != null) ...[
+                          const SizedBox(height: 10),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.cyanAccent.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.4)),
+                            ),
+                            child: Text(reply, style: const TextStyle(fontSize: 14)),
+                          ),
+                        ],
                         const SizedBox(height: 8),
                         ..._selectedSteps.map(
                           (s) => ListTile(
