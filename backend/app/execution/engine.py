@@ -65,6 +65,7 @@ async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
                     "status": step.status,
                     "verification_status": step.verification_status,
                     "error_code": step.error_code,
+                    "output": exec_result.data,
                 },
             )
         )

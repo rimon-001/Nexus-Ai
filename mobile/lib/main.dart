@@ -34,7 +34,6 @@ class NexusDashboard extends StatefulWidget {
 }
 
 class _NexusDashboardState extends State<NexusDashboard> {
-  // Use http://10.0.2.2:8000/api/v1 if running on an Android Emulator
   static const String baseUrl = 'http://127.0.0.1:8000/api/v1';
 
   final TextEditingController _controller = TextEditingController();
@@ -43,6 +42,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
   List<dynamic> _tasks = [];
   Map<String, dynamic>? _selectedTask;
   List<dynamic> _selectedSteps = [];
+  List<dynamic> _selectedEvents = [];
 
   @override
   void initState() {
@@ -74,7 +74,6 @@ class _NexusDashboardState extends State<NexusDashboard> {
     });
 
     try {
-      // 1. Create task
       final createRes = await http.post(
         Uri.parse('$baseUrl/tasks'),
         headers: {'Content-Type': 'application/json'},
@@ -90,7 +89,6 @@ class _NexusDashboardState extends State<NexusDashboard> {
       final created = jsonDecode(createRes.body) as Map<String, dynamic>;
       final taskId = created['task_id'] as String;
 
-      // 2. Plan task via Gemini
       final planRes = await http.post(Uri.parse('$baseUrl/tasks/$taskId/plan'));
       if (planRes.statusCode != 200) {
         throw Exception('Plan failed: ${planRes.body}');
@@ -112,15 +110,23 @@ class _NexusDashboardState extends State<NexusDashboard> {
     setState(() {
       _selectedTask = task;
       _selectedSteps = [];
+      _selectedEvents = [];
     });
 
     try {
-      final res = await http.get(Uri.parse('$baseUrl/tasks/$taskId/steps'));
-      if (res.statusCode == 200) {
-        setState(() {
-          _selectedSteps = jsonDecode(res.body) as List<dynamic>;
-        });
-      }
+      final responses = await Future.wait([
+        http.get(Uri.parse('$baseUrl/tasks/$taskId/steps')),
+        http.get(Uri.parse('$baseUrl/tasks/$taskId/events')),
+      ]);
+
+      setState(() {
+        if (responses[0].statusCode == 200) {
+          _selectedSteps = jsonDecode(responses[0].body) as List<dynamic>;
+        }
+        if (responses[1].statusCode == 200) {
+          _selectedEvents = jsonDecode(responses[1].body) as List<dynamic>;
+        }
+      });
     } catch (_) {}
   }
 
@@ -162,9 +168,27 @@ class _NexusDashboardState extends State<NexusDashboard> {
     }
   }
 
+  List<dynamic> _extractOutputs() {
+    final outputs = [];
+    for (final e in _selectedEvents) {
+      if (e['event_type'] == 'step.executed') {
+        final details = e['details'] as Map<String, dynamic>? ?? {};
+        final output = details['output'];
+        if (output is Map<String, dynamic> && output.isNotEmpty) {
+          outputs.add({
+            'tool_id': details['tool_id'] ?? 'tool',
+            'data': output,
+          });
+        }
+      }
+    }
+    return outputs;
+  }
+
   @override
   Widget build(BuildContext context) {
     final status = _selectedTask?['status']?.toString() ?? '';
+    final outputs = _extractOutputs();
 
     return Scaffold(
       appBar: AppBar(
@@ -180,7 +204,6 @@ class _NexusDashboardState extends State<NexusDashboard> {
         padding: const EdgeInsets.all(16),
         child: Column(
           children: [
-            // Input bar
             Row(
               children: [
                 Expanded(
@@ -189,7 +212,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
                     enabled: !_loading,
                     onSubmitted: (_) => _submitAndPlan(),
                     decoration: const InputDecoration(
-                      hintText: 'e.g. Create a file named todo.txt with "Buy milk"',
+                      hintText: 'e.g. Read demo.txt or Create todo.txt with "Buy milk"',
                       border: OutlineInputBorder(),
                     ),
                   ),
@@ -214,60 +237,97 @@ class _NexusDashboardState extends State<NexusDashboard> {
             ],
             const SizedBox(height: 16),
 
-            // Selected Task & Approval Card
             if (_selectedTask != null)
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              _selectedTask!['objective'] ?? 'No objective yet',
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                          ),
-                          Chip(
-                            label: Text(status.toUpperCase()),
-                            side: BorderSide(color: _statusColor(status)),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      ..._selectedSteps.map(
-                        (s) => ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.build_circle_outlined),
-                          title: Text('${s['tool_id']} — ${s['description']}'),
-                          subtitle: Text(
-                            'Risk: ${s['risk_level']} | Status: ${s['status']} | Verified: ${s['verification_status'] ?? 'pending'}',
-                          ),
-                        ),
-                      ),
-                      if (status == 'awaiting_approval') ...[
-                        const SizedBox(height: 12),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 340),
+                child: Card(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
                           children: [
-                            OutlinedButton.icon(
-                              onPressed: _loading ? null : () => _decide('reject'),
-                              icon: const Icon(Icons.close, color: Colors.redAccent),
-                              label: const Text('Reject'),
+                            Expanded(
+                              child: Text(
+                                _selectedTask!['objective'] ?? 'No objective yet',
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
                             ),
-                            const SizedBox(width: 12),
-                            FilledButton.icon(
-                              onPressed: _loading ? null : () => _decide('approve'),
-                              icon: const Icon(Icons.check),
-                              label: const Text('Approve & Execute'),
+                            Chip(
+                              label: Text(status.toUpperCase()),
+                              side: BorderSide(color: _statusColor(status)),
                             ),
                           ],
                         ),
+                        const SizedBox(height: 8),
+                        ..._selectedSteps.map(
+                          (s) => ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.build_circle_outlined),
+                            title: Text('${s['tool_id']} — ${s['description']}'),
+                            subtitle: Text(
+                              'Risk: ${s['risk_level']} | Status: ${s['status']} | Verified: ${s['verification_status'] ?? 'pending'}',
+                            ),
+                          ),
+                        ),
+                        if (outputs.isNotEmpty) ...[
+                          const Divider(),
+                          const Text('Tool Output', style: TextStyle(fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 6),
+                          ...outputs.map(
+                            (o) => Container(
+                              width: double.infinity,
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: Colors.black38,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.white12),
+                              ),
+                              child: SelectableText(
+                                const JsonEncoder.withIndent('  ').convert(o['data']),
+                                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (_selectedEvents.isNotEmpty) ...[
+                          const Divider(),
+                          const Text('Audit Timeline', style: TextStyle(fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 4),
+                          ..._selectedEvents.map(
+                            (e) => Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Text(
+                                '• ${e['event_type']} (${e['actor']}) — ${e['created_at']}',
+                                style: const TextStyle(fontSize: 12, color: Colors.white70),
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (status == 'awaiting_approval') ...[
+                          const SizedBox(height: 12),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              OutlinedButton.icon(
+                                onPressed: _loading ? null : () => _decide('reject'),
+                                icon: const Icon(Icons.close, color: Colors.redAccent),
+                                label: const Text('Reject'),
+                              ),
+                              const SizedBox(width: 12),
+                              FilledButton.icon(
+                                onPressed: _loading ? null : () => _decide('approve'),
+                                icon: const Icon(Icons.check),
+                                label: const Text('Approve & Execute'),
+                              ),
+                            ],
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -279,7 +339,6 @@ class _NexusDashboardState extends State<NexusDashboard> {
             ),
             const SizedBox(height: 8),
 
-            // Task History List
             Expanded(
               child: ListView.builder(
                 itemCount: _tasks.length,
