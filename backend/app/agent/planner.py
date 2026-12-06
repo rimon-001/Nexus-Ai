@@ -63,7 +63,7 @@ class GeminiPlanner:
             "Rules:\n"
             "- Only use tool_id values from Available tools.\n"
             "- For filesystem.create_text, arguments must be {\"path\": \"relative/path.txt\", \"content\": \"...\"}.\n"
-            "- For filesystem.read_text, arguments must be {\"path\": \"relative/path.txt\"}.\n"
+            "- For filesystem.read_text, arguments must be {\"path\": \"relative/path.txt\"}.\n- For filesystem.list_dir, arguments must be {\"path\": \".\"} or a relative subfolder.\n- For filesystem.append_text, arguments must be {\"path\": \"relative/path.txt\", \"content\": \"...\"}.\n"
             "- Return ONLY valid JSON matching this schema:\n"
             '{"objective": "string", "plan_version": 1, "requires_clarification": false, "clarification_question": null, '
             '"steps": [{"step_id": "step_1", "description": "string", "tool_id": "string", "arguments": {}, '
