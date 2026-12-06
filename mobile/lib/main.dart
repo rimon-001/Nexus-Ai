@@ -4,6 +4,7 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 void main() {
   runApp(const NexusApp());
@@ -287,8 +288,15 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
       if (action == 'approve') {
         final outputs = _extractOutputs();
+        for (final o in outputs) {
+          final clientAction = o['data']['client_action'];
+          if (clientAction is Map && clientAction['uri'] != null) {
+            final uri = Uri.parse(clientAction['uri'].toString());
+            await launchUrl(uri, mode: LaunchMode.externalApplication);
+          }
+        }
         if (outputs.isNotEmpty && outputs.first['data']['content'] != null) {
-          await _speak('Task completed. File content: ${outputs.first['data']['content']}');
+          await _speak('${outputs.first['data']['content']}');
         } else {
           await _speak('Task completed and verified.');
         }

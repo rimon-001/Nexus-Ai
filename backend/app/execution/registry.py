@@ -1,4 +1,5 @@
 from app.tools.base import Tool
+from app.tools.device.phone_actions import CallTool, OpenUrlTool, SmsTool
 from app.tools.filesystem.append_text import AppendTextTool
 from app.tools.filesystem.create_text import CreateTextTool
 from app.tools.filesystem.list_dir import ListDirTool
@@ -38,3 +39,6 @@ tool_registry.register(AppendTextTool())
 tool_registry.register(SaveNoteTool())
 tool_registry.register(SearchNotesTool())
 tool_registry.register(WebSearchTool())
+tool_registry.register(OpenUrlTool())
+tool_registry.register(CallTool())
+tool_registry.register(SmsTool())
