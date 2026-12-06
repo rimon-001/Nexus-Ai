@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 void main() {
@@ -36,8 +37,12 @@ class NexusDashboard extends StatefulWidget {
 }
 
 class _NexusDashboardState extends State<NexusDashboard> {
-  static const String baseUrl = String.fromEnvironment('API_URL', defaultValue: 'http://127.0.0.1:8000/api/v1');
+  static const String _defaultApiUrl = String.fromEnvironment(
+    'API_URL',
+    defaultValue: 'http://127.0.0.1:8000/api/v1',
+  );
 
+  String _baseUrl = _defaultApiUrl;
   final TextEditingController _controller = TextEditingController();
   final SpeechToText _speech = SpeechToText();
   final FlutterTts _tts = FlutterTts();
@@ -46,7 +51,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
   bool _speechReady = false;
   bool _isListening = false;
   bool _voiceReplyEnabled = true;
-  String _localeId = 'en_US'; // Toggle between en_US and bn_BD
+  String _localeId = 'en_US';
   String? _error;
 
   List<dynamic> _tasks = [];
@@ -57,8 +62,55 @@ class _NexusDashboardState extends State<NexusDashboard> {
   @override
   void initState() {
     super.initState();
-    _initVoice();
-    _fetchTasks();
+    _initApp();
+  }
+
+  Future<void> _initApp() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedUrl = prefs.getString('nexus_api_url');
+    if (savedUrl != null && savedUrl.trim().isNotEmpty) {
+      setState(() => _baseUrl = savedUrl.trim());
+    }
+    await _initVoice();
+    await _fetchTasks();
+  }
+
+  Future<void> _openSettingsDialog() async {
+    final urlController = TextEditingController(text: _baseUrl);
+    final updated = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Server Settings'),
+        content: TextField(
+          controller: urlController,
+          decoration: const InputDecoration(
+            labelText: 'Backend API URL',
+            hintText: 'http://192.168.0.140:8000/api/v1',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, urlController.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+
+    if (updated != null && updated.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('nexus_api_url', updated);
+      setState(() {
+        _baseUrl = updated;
+        _error = null;
+      });
+      await _fetchTasks();
+    }
   }
 
   Future<void> _initVoice() async {
@@ -84,7 +136,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
   Future<void> _toggleListening() async {
     if (!_speechReady) {
-      setState(() => _error = 'Microphone/Speech recognition not available on this browser or device.');
+      setState(() => _error = 'Microphone/Speech recognition not available.');
       return;
     }
 
@@ -119,7 +171,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
   Future<void> _fetchTasks() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/tasks'));
+      final res = await http.get(Uri.parse('$_baseUrl/tasks'));
       if (res.statusCode == 200) {
         setState(() {
           _tasks = jsonDecode(res.body) as List<dynamic>;
@@ -127,7 +179,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
         });
       }
     } catch (e) {
-      setState(() => _error = 'Cannot reach backend at $baseUrl');
+      setState(() => _error = 'Cannot reach backend at $_baseUrl');
     }
   }
 
@@ -135,6 +187,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     final text = _controller.text.trim();
     if (text.isEmpty) return;
 
+    final wasListening = _isListening;
     if (_isListening) {
       await _speech.stop();
       setState(() => _isListening = false);
@@ -147,11 +200,11 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
     try {
       final createRes = await http.post(
-        Uri.parse('$baseUrl/tasks'),
+        Uri.parse('$_baseUrl/tasks'),
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'instruction': text,
-          'input_mode': _isListening ? 'voice' : 'text',
+          'input_mode': wasListening ? 'voice' : 'text',
           'language': _localeId,
           'execution_mode': 'supervised',
         }),
@@ -162,7 +215,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
       final created = jsonDecode(createRes.body) as Map<String, dynamic>;
       final taskId = created['task_id'] as String;
 
-      final planRes = await http.post(Uri.parse('$baseUrl/tasks/$taskId/plan'));
+      final planRes = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/plan'));
       if (planRes.statusCode != 200) {
         throw Exception('Plan failed: ${planRes.body}');
       }
@@ -171,6 +224,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
       _controller.clear();
       await _selectTask(planned);
       await _fetchTasks();
+
       if (planned['status'] == 'completed') {
         final outputs = _extractOutputs();
         if (outputs.isNotEmpty && outputs.first['data']['content'] != null) {
@@ -198,8 +252,8 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
     try {
       final responses = await Future.wait([
-        http.get(Uri.parse('$baseUrl/tasks/$taskId/steps')),
-        http.get(Uri.parse('$baseUrl/tasks/$taskId/events')),
+        http.get(Uri.parse('$_baseUrl/tasks/$taskId/steps')),
+        http.get(Uri.parse('$_baseUrl/tasks/$taskId/events')),
       ]);
 
       setState(() {
@@ -223,7 +277,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     });
 
     try {
-      final res = await http.post(Uri.parse('$baseUrl/tasks/$taskId/$action'));
+      final res = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/$action'));
       if (res.statusCode != 200) {
         throw Exception('$action failed: ${res.body}');
       }
@@ -286,7 +340,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('NEXUS AI — Agent Core v0.1'),
+        title: const Text('NEXUS AI'),
         actions: [
           TextButton(
             onPressed: () {
@@ -300,6 +354,11 @@ class _NexusDashboardState extends State<NexusDashboard> {
             tooltip: _voiceReplyEnabled ? 'Mute voice replies' : 'Enable voice replies',
             icon: Icon(_voiceReplyEnabled ? Icons.volume_up : Icons.volume_off),
             onPressed: () => setState(() => _voiceReplyEnabled = !_voiceReplyEnabled),
+          ),
+          IconButton(
+            tooltip: 'Server Settings',
+            icon: const Icon(Icons.settings),
+            onPressed: _openSettingsDialog,
           ),
           IconButton(
             icon: const Icon(Icons.refresh),
@@ -328,13 +387,13 @@ class _NexusDashboardState extends State<NexusDashboard> {
                     onSubmitted: (_) => _submitAndPlan(),
                     decoration: InputDecoration(
                       hintText: _isListening
-                          ? 'Listening (${_localeId == 'en_US' ? 'English' : 'Bangla'})...'
-                          : 'Speak or type an instruction...',
+                          ? 'Listening (${_localeId == 'en_US' ? 'EN' : 'BN'})...'
+                          : 'Speak or type...',
                       border: const OutlineInputBorder(),
                     ),
                   ),
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 10),
                 FilledButton.icon(
                   onPressed: _loading ? null : _submitAndPlan,
                   icon: _loading
