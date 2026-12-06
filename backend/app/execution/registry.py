@@ -5,6 +5,7 @@ from app.tools.filesystem.list_dir import ListDirTool
 from app.tools.filesystem.read_text import ReadTextTool
 from app.tools.memory.save_note import SaveNoteTool
 from app.tools.memory.search_notes import SearchNotesTool
+from app.tools.web.search import WebSearchTool
 
 
 class ToolRegistry:
@@ -36,3 +37,4 @@ tool_registry.register(ListDirTool())
 tool_registry.register(AppendTextTool())
 tool_registry.register(SaveNoteTool())
 tool_registry.register(SearchNotesTool())
+tool_registry.register(WebSearchTool())
