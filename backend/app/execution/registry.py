@@ -1,0 +1,30 @@
+from app.tools.base import Tool
+from app.tools.filesystem.create_text import CreateTextTool
+from app.tools.filesystem.read_text import ReadTextTool
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool) -> None:
+        self._tools[tool.tool_id] = tool
+
+    def get(self, tool_id: str) -> Tool | None:
+        return self._tools.get(tool_id)
+
+    def metadata(self) -> list[dict]:
+        return [
+            {
+                "tool_id": t.tool_id,
+                "version": t.version,
+                "description": t.description,
+                "risk_level": t.risk_level.value,
+            }
+            for t in self._tools.values()
+        ]
+
+
+tool_registry = ToolRegistry()
+tool_registry.register(ReadTextTool())
+tool_registry.register(CreateTextTool())
