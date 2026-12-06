@@ -217,3 +217,67 @@ async def plan_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
         objective=task.objective,
         created_at=task.created_at,
     )
+
+
+@router.post("/{task_id}/approve", response_model=TaskResponse)
+async def approve_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
+    from app.execution.engine import execute_approved_task
+
+    task = await db.get(AgentTask, str(task_id))
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
+        )
+
+    if TaskStatus(task.status) != TaskStatus.AWAITING_APPROVAL:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "NOT_AWAITING_APPROVAL", "message": f"Task is in '{task.status}' state."},
+        )
+
+    db.add(TaskEvent(task_id=task.id, event_type="task.approved", actor="user", details_json={}))
+    await db.flush()
+
+    task = await execute_approved_task(task, db)
+    return TaskResponse(
+        task_id=UUID(task.id),
+        status=TaskStatus(task.status),
+        objective=task.objective,
+        created_at=task.created_at,
+    )
+
+
+@router.post("/{task_id}/reject", response_model=TaskResponse)
+async def reject_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
+    task = await db.get(AgentTask, str(task_id))
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
+        )
+
+    if TaskStatus(task.status) != TaskStatus.AWAITING_APPROVAL:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "NOT_AWAITING_APPROVAL", "message": f"Task is in '{task.status}' state."},
+        )
+
+    validate_task_transition(TaskStatus(task.status), TaskStatus.CANCELLED)
+    task.status = TaskStatus.CANCELLED.value
+    task.completed_at = utc_now()
+
+    result = await db.execute(select(TaskStep).where(TaskStep.task_id == task.id))
+    for step in result.scalars().all():
+        step.status = StepStatus.CANCELLED.value
+
+    db.add(TaskEvent(task_id=task.id, event_type="task.rejected", actor="user", details_json={}))
+    await db.commit()
+    await db.refresh(task)
+
+    return TaskResponse(
+        task_id=UUID(task.id),
+        status=TaskStatus(task.status),
+        objective=task.objective,
+        created_at=task.created_at,
+    )
