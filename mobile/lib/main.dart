@@ -44,6 +44,12 @@ class _NexusDashboardState extends State<NexusDashboard> {
   );
 
   String _baseUrl = _defaultApiUrl;
+  String _apiKey = const String.fromEnvironment('NEXUS_API_KEY', defaultValue: '');
+
+  Map<String, String> _headers({bool json = false}) => {
+        if (json) 'Content-Type': 'application/json',
+        if (_apiKey.isNotEmpty) 'X-NEXUS-KEY': _apiKey,
+      };
   final TextEditingController _controller = TextEditingController();
   final SpeechToText _speech = SpeechToText();
   final FlutterTts _tts = FlutterTts();
@@ -69,45 +75,64 @@ class _NexusDashboardState extends State<NexusDashboard> {
   Future<void> _initApp() async {
     final prefs = await SharedPreferences.getInstance();
     final savedUrl = prefs.getString('nexus_api_url');
-    if (savedUrl != null && savedUrl.trim().isNotEmpty) {
-      setState(() => _baseUrl = savedUrl.trim());
-    }
+    final savedKey = prefs.getString('nexus_api_key');
+    setState(() {
+      if (savedUrl != null && savedUrl.trim().isNotEmpty) _baseUrl = savedUrl.trim();
+      if (savedKey != null) _apiKey = savedKey.trim();
+    });
     await _initVoice();
     await _fetchTasks();
   }
 
   Future<void> _openSettingsDialog() async {
     final urlController = TextEditingController(text: _baseUrl);
-    final updated = await showDialog<String>(
+    final keyController = TextEditingController(text: _apiKey);
+    final saved = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Server Settings'),
-        content: TextField(
-          controller: urlController,
-          decoration: const InputDecoration(
-            labelText: 'Backend API URL',
-            hintText: 'http://192.168.0.140:8000/api/v1',
-            border: OutlineInputBorder(),
-          ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: urlController,
+              decoration: const InputDecoration(
+                labelText: 'Backend API URL',
+                hintText: 'http://192.168.0.140:8000/api/v1',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: keyController,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'API Key (X-NEXUS-KEY)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, urlController.text.trim()),
+            onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Save'),
           ),
         ],
       ),
     );
 
-    if (updated != null && updated.isNotEmpty) {
+    if (saved == true && urlController.text.trim().isNotEmpty) {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('nexus_api_url', updated);
+      await prefs.setString('nexus_api_url', urlController.text.trim());
+      await prefs.setString('nexus_api_key', keyController.text.trim());
       setState(() {
-        _baseUrl = updated;
+        _baseUrl = urlController.text.trim();
+        _apiKey = keyController.text.trim();
         _error = null;
       });
       await _fetchTasks();
@@ -172,12 +197,14 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
   Future<void> _fetchTasks() async {
     try {
-      final res = await http.get(Uri.parse('$_baseUrl/tasks'));
+      final res = await http.get(Uri.parse('$_baseUrl/tasks'), headers: _headers());
       if (res.statusCode == 200) {
         setState(() {
           _tasks = jsonDecode(res.body) as List<dynamic>;
           _error = null;
         });
+      } else if (res.statusCode == 401) {
+        setState(() => _error = 'Unauthorized: set your API Key in Settings.');
       }
     } catch (e) {
       setState(() => _error = 'Cannot reach backend at $_baseUrl');
@@ -202,7 +229,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     try {
       final createRes = await http.post(
         Uri.parse('$_baseUrl/tasks'),
-        headers: {'Content-Type': 'application/json'},
+        headers: _headers(json: true),
         body: jsonEncode({
           'instruction': text,
           'input_mode': wasListening ? 'voice' : 'text',
@@ -216,7 +243,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
       final created = jsonDecode(createRes.body) as Map<String, dynamic>;
       final taskId = created['task_id'] as String;
 
-      final planRes = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/plan'));
+      final planRes = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/plan'), headers: _headers());
       if (planRes.statusCode != 200) {
         throw Exception('Plan failed: ${planRes.body}');
       }
@@ -253,8 +280,8 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
     try {
       final responses = await Future.wait([
-        http.get(Uri.parse('$_baseUrl/tasks/$taskId/steps')),
-        http.get(Uri.parse('$_baseUrl/tasks/$taskId/events')),
+        http.get(Uri.parse('$_baseUrl/tasks/$taskId/steps'), headers: _headers()),
+        http.get(Uri.parse('$_baseUrl/tasks/$taskId/events'), headers: _headers()),
       ]);
 
       setState(() {
@@ -278,7 +305,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     });
 
     try {
-      final res = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/$action'));
+      final res = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/$action'), headers: _headers());
       if (res.statusCode != 200) {
         throw Exception('$action failed: ${res.body}');
       }
