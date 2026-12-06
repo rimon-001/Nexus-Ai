@@ -36,7 +36,7 @@ class NexusDashboard extends StatefulWidget {
 }
 
 class _NexusDashboardState extends State<NexusDashboard> {
-  static const String baseUrl = 'http://127.0.0.1:8000/api/v1';
+  static const String baseUrl = String.fromEnvironment('API_URL', defaultValue: 'http://127.0.0.1:8000/api/v1');
 
   final TextEditingController _controller = TextEditingController();
   final SpeechToText _speech = SpeechToText();
