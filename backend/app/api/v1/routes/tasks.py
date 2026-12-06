@@ -182,11 +182,31 @@ async def plan_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
     plan = await planner.create_plan(task.instruction, tool_registry.metadata())
     plan_validator.validate(plan, tool_registry)
 
+    from app.execution.engine import execute_approved_task
+
     task.objective = plan.objective
     task.plan_version = plan.plan_version
-    task.status = TaskStatus.AWAITING_APPROVAL.value if not plan.requires_clarification else TaskStatus.FAILED.value
+
+    all_low_risk = (
+        not plan.requires_clarification
+        and len(plan.steps) > 0
+        and all(
+            (tool := tool_registry.get(step.tool_id)) is not None
+            and tool.risk_level == RiskLevel.LOW
+            for step in plan.steps
+        )
+    )
+
+    if plan.requires_clarification:
+        task.status = TaskStatus.FAILED.value
+    elif all_low_risk:
+        task.status = TaskStatus.VALIDATING.value
+    else:
+        task.status = TaskStatus.AWAITING_APPROVAL.value
 
     for step in plan.steps:
+        tool = tool_registry.get(step.tool_id)
+        authoritative_risk = tool.risk_level.value if tool else step.risk_level.value
         db.add(
             TaskStep(
                 task_id=task.id,
@@ -195,8 +215,8 @@ async def plan_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
                 tool_id=step.tool_id,
                 arguments_json=step.arguments,
                 depends_on_json=step.depends_on,
-                status=StepStatus.AWAITING_APPROVAL.value,
-                risk_level=step.risk_level.value,
+                status=StepStatus.READY.value if all_low_risk else StepStatus.AWAITING_APPROVAL.value,
+                risk_level=authoritative_risk,
             )
         )
 
@@ -205,11 +225,28 @@ async def plan_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
             task_id=task.id,
             event_type="task.planned",
             actor="planner",
-            details_json={"step_count": len(plan.steps), "objective": plan.objective},
+            details_json={
+                "step_count": len(plan.steps),
+                "objective": plan.objective,
+                "auto_approved": all_low_risk,
+            },
         )
     )
-    await db.commit()
-    await db.refresh(task)
+
+    if all_low_risk:
+        db.add(
+            TaskEvent(
+                task_id=task.id,
+                event_type="task.auto_approved",
+                actor="policy_engine",
+                details_json={"reason": "All steps are low-risk read-only tools."},
+            )
+        )
+        await db.flush()
+        task = await execute_approved_task(task, db)
+    else:
+        await db.commit()
+        await db.refresh(task)
 
     return TaskResponse(
         task_id=UUID(task.id),

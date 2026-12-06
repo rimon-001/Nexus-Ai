@@ -171,7 +171,16 @@ class _NexusDashboardState extends State<NexusDashboard> {
       _controller.clear();
       await _selectTask(planned);
       await _fetchTasks();
-      await _speak('Plan ready for approval.');
+      if (planned['status'] == 'completed') {
+        final outputs = _extractOutputs();
+        if (outputs.isNotEmpty && outputs.first['data']['content'] != null) {
+          await _speak('Done. File content: ${outputs.first['data']['content']}');
+        } else {
+          await _speak('Task completed automatically.');
+        }
+      } else {
+        await _speak('Plan ready for approval.');
+      }
     } catch (e) {
       setState(() => _error = e.toString());
     } finally {
