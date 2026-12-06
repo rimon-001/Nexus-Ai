@@ -3,9 +3,18 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models.task import AgentTask, TaskEvent
+from app.core.state_machine import validate_task_transition
+from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.db.session import get_db
-from app.schemas.task import TaskCreate, TaskResponse, TaskStatus
+from app.schemas.task import (
+    RiskLevel,
+    StepStatus,
+    TaskCreate,
+    TaskEventResponse,
+    TaskResponse,
+    TaskStatus,
+    TaskStepResponse,
+)
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -64,6 +73,88 @@ async def get_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
         )
+    return TaskResponse(
+        task_id=UUID(task.id),
+        status=TaskStatus(task.status),
+        objective=task.objective,
+        created_at=task.created_at,
+    )
+
+
+@router.get("/{task_id}/steps", response_model=list[TaskStepResponse])
+async def get_task_steps(task_id: UUID, db: AsyncSession = Depends(get_db)):
+    task = await db.get(AgentTask, str(task_id))
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
+        )
+    result = await db.execute(select(TaskStep).where(TaskStep.task_id == str(task_id)))
+    steps = result.scalars().all()
+    return [
+        TaskStepResponse(
+            step_id=UUID(s.id),
+            step_key=s.step_key,
+            description=s.description,
+            tool_id=s.tool_id,
+            status=StepStatus(s.status),
+            risk_level=RiskLevel(s.risk_level),
+            verification_status=s.verification_status,
+            error_code=s.error_code,
+        )
+        for s in steps
+    ]
+
+
+@router.get("/{task_id}/events", response_model=list[TaskEventResponse])
+async def get_task_events(task_id: UUID, db: AsyncSession = Depends(get_db)):
+    task = await db.get(AgentTask, str(task_id))
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
+        )
+    result = await db.execute(
+        select(TaskEvent).where(TaskEvent.task_id == str(task_id)).order_by(TaskEvent.created_at.asc())
+    )
+    events = result.scalars().all()
+    return [
+        TaskEventResponse(
+            event_id=UUID(e.id),
+            event_type=e.event_type,
+            actor=e.actor,
+            details=e.details_json,
+            created_at=e.created_at,
+        )
+        for e in events
+    ]
+
+
+@router.post("/{task_id}/cancel", response_model=TaskResponse)
+async def cancel_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
+    task = await db.get(AgentTask, str(task_id))
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
+        )
+
+    current_status = TaskStatus(task.status)
+    validate_task_transition(current_status, TaskStatus.CANCELLED)
+
+    task.status = TaskStatus.CANCELLED.value
+    task.completed_at = utc_now()
+
+    event = TaskEvent(
+        task_id=task.id,
+        event_type="task.cancelled",
+        actor="user",
+        details_json={"previous_status": current_status.value},
+    )
+    db.add(event)
+    await db.commit()
+    await db.refresh(task)
+
     return TaskResponse(
         task_id=UUID(task.id),
         status=TaskStatus(task.status),

@@ -19,6 +19,33 @@ class TaskStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class StepStatus(StrEnum):
+    PENDING = "pending"
+    BLOCKED = "blocked"
+    READY = "ready"
+    AWAITING_APPROVAL = "awaiting_approval"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+
+
+class RiskLevel(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    RESTRICTED = "restricted"
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    INVALIDATED = "invalidated"
+
+
 class TaskCreate(BaseModel):
     instruction: str = Field(min_length=1, max_length=8000)
     input_mode: str = "text"
@@ -30,4 +57,23 @@ class TaskResponse(BaseModel):
     task_id: UUID
     status: TaskStatus
     objective: str | None = None
+    created_at: datetime
+
+
+class TaskStepResponse(BaseModel):
+    step_id: UUID
+    step_key: str
+    description: str
+    tool_id: str
+    status: StepStatus
+    risk_level: RiskLevel
+    verification_status: str | None = None
+    error_code: str | None = None
+
+
+class TaskEventResponse(BaseModel):
+    event_id: UUID
+    event_type: str
+    actor: str
+    details: dict
     created_at: datetime
