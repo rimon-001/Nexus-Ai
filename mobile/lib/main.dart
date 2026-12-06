@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
+import 'package:speech_to_text/speech_to_text.dart';
 
 void main() {
   runApp(const NexusApp());
@@ -37,8 +39,16 @@ class _NexusDashboardState extends State<NexusDashboard> {
   static const String baseUrl = 'http://127.0.0.1:8000/api/v1';
 
   final TextEditingController _controller = TextEditingController();
+  final SpeechToText _speech = SpeechToText();
+  final FlutterTts _tts = FlutterTts();
+
   bool _loading = false;
+  bool _speechReady = false;
+  bool _isListening = false;
+  bool _voiceReplyEnabled = true;
+  String _localeId = 'en_US'; // Toggle between en_US and bn_BD
   String? _error;
+
   List<dynamic> _tasks = [];
   Map<String, dynamic>? _selectedTask;
   List<dynamic> _selectedSteps = [];
@@ -47,7 +57,64 @@ class _NexusDashboardState extends State<NexusDashboard> {
   @override
   void initState() {
     super.initState();
+    _initVoice();
     _fetchTasks();
+  }
+
+  Future<void> _initVoice() async {
+    try {
+      final available = await _speech.initialize(
+        onStatus: (status) {
+          if (status == 'done' || status == 'notListening') {
+            if (mounted) setState(() => _isListening = false);
+          }
+        },
+        onError: (err) {
+          if (mounted) {
+            setState(() {
+              _isListening = false;
+              _error = 'Voice error: ${err.errorMsg}';
+            });
+          }
+        },
+      );
+      if (mounted) setState(() => _speechReady = available);
+    } catch (_) {}
+  }
+
+  Future<void> _toggleListening() async {
+    if (!_speechReady) {
+      setState(() => _error = 'Microphone/Speech recognition not available on this browser or device.');
+      return;
+    }
+
+    if (_isListening) {
+      await _speech.stop();
+      setState(() => _isListening = false);
+      return;
+    }
+
+    setState(() {
+      _error = null;
+      _isListening = true;
+    });
+
+    await _speech.listen(
+      localeId: _localeId,
+      onResult: (result) {
+        setState(() {
+          _controller.text = result.recognizedWords;
+        });
+      },
+    );
+  }
+
+  Future<void> _speak(String text) async {
+    if (!_voiceReplyEnabled || text.trim().isEmpty) return;
+    try {
+      await _tts.setLanguage(_localeId == 'bn_BD' ? 'bn-BD' : 'en-US');
+      await _tts.speak(text);
+    } catch (_) {}
   }
 
   Future<void> _fetchTasks() async {
@@ -68,6 +135,11 @@ class _NexusDashboardState extends State<NexusDashboard> {
     final text = _controller.text.trim();
     if (text.isEmpty) return;
 
+    if (_isListening) {
+      await _speech.stop();
+      setState(() => _isListening = false);
+    }
+
     setState(() {
       _loading = true;
       _error = null;
@@ -79,7 +151,8 @@ class _NexusDashboardState extends State<NexusDashboard> {
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'instruction': text,
-          'input_mode': 'text',
+          'input_mode': _isListening ? 'voice' : 'text',
+          'language': _localeId,
           'execution_mode': 'supervised',
         }),
       );
@@ -98,6 +171,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
       _controller.clear();
       await _selectTask(planned);
       await _fetchTasks();
+      await _speak('Plan ready for approval.');
     } catch (e) {
       setState(() => _error = e.toString());
     } finally {
@@ -147,6 +221,17 @@ class _NexusDashboardState extends State<NexusDashboard> {
       final updated = jsonDecode(res.body) as Map<String, dynamic>;
       await _selectTask(updated);
       await _fetchTasks();
+
+      if (action == 'approve') {
+        final outputs = _extractOutputs();
+        if (outputs.isNotEmpty && outputs.first['data']['content'] != null) {
+          await _speak('Task completed. File content: ${outputs.first['data']['content']}');
+        } else {
+          await _speak('Task completed and verified.');
+        }
+      } else {
+        await _speak('Task rejected.');
+      }
     } catch (e) {
       setState(() => _error = e.toString());
     } finally {
@@ -194,6 +279,19 @@ class _NexusDashboardState extends State<NexusDashboard> {
       appBar: AppBar(
         title: const Text('NEXUS AI — Agent Core v0.1'),
         actions: [
+          TextButton(
+            onPressed: () {
+              setState(() {
+                _localeId = _localeId == 'en_US' ? 'bn_BD' : 'en_US';
+              });
+            },
+            child: Text(_localeId == 'en_US' ? 'EN' : 'BN'),
+          ),
+          IconButton(
+            tooltip: _voiceReplyEnabled ? 'Mute voice replies' : 'Enable voice replies',
+            icon: Icon(_voiceReplyEnabled ? Icons.volume_up : Icons.volume_off),
+            onPressed: () => setState(() => _voiceReplyEnabled = !_voiceReplyEnabled),
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             onPressed: _fetchTasks,
@@ -206,14 +304,24 @@ class _NexusDashboardState extends State<NexusDashboard> {
           children: [
             Row(
               children: [
+                IconButton.filledTonal(
+                  onPressed: _loading ? null : _toggleListening,
+                  icon: Icon(
+                    _isListening ? Icons.mic : Icons.mic_none,
+                    color: _isListening ? Colors.redAccent : null,
+                  ),
+                ),
+                const SizedBox(width: 8),
                 Expanded(
                   child: TextField(
                     controller: _controller,
                     enabled: !_loading,
                     onSubmitted: (_) => _submitAndPlan(),
-                    decoration: const InputDecoration(
-                      hintText: 'e.g. Read demo.txt or Create todo.txt with "Buy milk"',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      hintText: _isListening
+                          ? 'Listening (${_localeId == 'en_US' ? 'English' : 'Bangla'})...'
+                          : 'Speak or type an instruction...',
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                 ),
