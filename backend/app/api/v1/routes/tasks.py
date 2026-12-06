@@ -161,3 +161,59 @@ async def cancel_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
         objective=task.objective,
         created_at=task.created_at,
     )
+
+
+@router.post("/{task_id}/plan", response_model=TaskResponse)
+async def plan_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
+    from app.agent.planner import plan_validator, planner
+    from app.execution.registry import tool_registry
+
+    task = await db.get(AgentTask, str(task_id))
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
+        )
+
+    validate_task_transition(TaskStatus(task.status), TaskStatus.UNDERSTANDING)
+    task.status = TaskStatus.PLANNING.value
+    await db.flush()
+
+    plan = await planner.create_plan(task.instruction, tool_registry.metadata())
+    plan_validator.validate(plan, tool_registry)
+
+    task.objective = plan.objective
+    task.plan_version = plan.plan_version
+    task.status = TaskStatus.AWAITING_APPROVAL.value if not plan.requires_clarification else TaskStatus.FAILED.value
+
+    for step in plan.steps:
+        db.add(
+            TaskStep(
+                task_id=task.id,
+                step_key=step.step_id,
+                description=step.description,
+                tool_id=step.tool_id,
+                arguments_json=step.arguments,
+                depends_on_json=step.depends_on,
+                status=StepStatus.AWAITING_APPROVAL.value,
+                risk_level=step.risk_level.value,
+            )
+        )
+
+    db.add(
+        TaskEvent(
+            task_id=task.id,
+            event_type="task.planned",
+            actor="planner",
+            details_json={"step_count": len(plan.steps), "objective": plan.objective},
+        )
+    )
+    await db.commit()
+    await db.refresh(task)
+
+    return TaskResponse(
+        task_id=UUID(task.id),
+        status=TaskStatus(task.status),
+        objective=task.objective,
+        created_at=task.created_at,
+    )
