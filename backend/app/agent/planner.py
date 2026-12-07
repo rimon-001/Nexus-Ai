@@ -1,3 +1,4 @@
+import asyncio
 import json
 import httpx
 from fastapi import HTTPException, status
@@ -70,20 +71,38 @@ class GeminiPlanner:
             '"depends_on": [], "expected_result": "string", "risk_level": "low|medium|high|restricted"}]}'
         )
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent"
         payload = {
             "contents": [{"parts": [{"text": f"{system_prompt}\n\nUser instruction: {instruction}"}]}],
             "generationConfig": {"responseMimeType": "application/json"},
         }
 
+        models_to_try = list(dict.fromkeys([settings.gemini_model, "gemini-2.5-flash"]))
+        resp = None
+        data = None
+
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, params={"key": settings.gemini_api_key}, json=payload)
-            if resp.status_code != 200:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail={"code": "AI_PROVIDER_ERROR", "message": f"Gemini returned {resp.status_code}"},
-                )
-            data = resp.json()
+            for model in models_to_try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                for attempt in range(2):
+                    resp = await client.post(url, params={"key": settings.gemini_api_key}, json=payload)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        break
+                    if resp.status_code in (429, 503) and attempt == 0:
+                        await asyncio.sleep(1.5)
+                        continue
+                    break
+                if data is not None:
+                    break
+
+        if data is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "AI_PROVIDER_ERROR",
+                    "message": f"Gemini returned {resp.status_code if resp else 'unknown'}",
+                },
+            )
 
         try:
             raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
