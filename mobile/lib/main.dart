@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -52,6 +53,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
       };
   final TextEditingController _controller = TextEditingController();
   final SpeechToText _speech = SpeechToText();
+  final ImagePicker _picker = ImagePicker();
   final FlutterTts _tts = FlutterTts();
 
   bool _loading = false;
@@ -338,6 +340,103 @@ class _NexusDashboardState extends State<NexusDashboard> {
     }
   }
 
+  Future<void> _openVisionSheet() async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt),
+              title: const Text('Take Photo'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library),
+              title: const Text('Choose from Gallery'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source != null) {
+      await _analyzeImage(source);
+    }
+  }
+
+  Future<void> _analyzeImage(ImageSource source) async {
+    final picked = await _picker.pickImage(
+      source: source,
+      maxWidth: 1280,
+      imageQuality: 80,
+    );
+    if (picked == null) return;
+
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      final bytes = await picked.readAsBytes();
+      final mime = picked.name.toLowerCase().endsWith('.png')
+          ? 'image/png'
+          : 'image/jpeg';
+      final userPrompt = _controller.text.trim();
+      final res = await http.post(
+        Uri.parse('$_baseUrl/vision/analyze'),
+        headers: _headers(json: true),
+        body: jsonEncode({
+          'image_base64': base64Encode(bytes),
+          'mime_type': mime,
+          'prompt': userPrompt.isNotEmpty
+              ? userPrompt
+              : 'Describe what you see clearly and extract any important text or action items.',
+          'language': _localeId,
+        }),
+      );
+
+      if (res.statusCode != 200) {
+        throw Exception('Vision failed: ${res.body}');
+      }
+
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final analysis = (data['analysis'] ?? '').toString();
+
+      if (_voiceReplyEnabled && analysis.isNotEmpty) {
+        await _speak(analysis);
+      }
+      if (!mounted) return;
+
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('NEXUS Vision'),
+          content: SingleChildScrollView(child: SelectableText(analysis)),
+          actions: [
+            TextButton(
+              onPressed: () {
+                _controller.text = analysis;
+                Navigator.pop(ctx);
+              },
+              child: const Text('Use as Input'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    } catch (e) {
+      setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
   Color _statusColor(String status) {
     switch (status) {
       case 'completed':
@@ -402,6 +501,11 @@ class _NexusDashboardState extends State<NexusDashboard> {
             tooltip: _voiceReplyEnabled ? 'Mute voice replies' : 'Enable voice replies',
             icon: Icon(_voiceReplyEnabled ? Icons.volume_up : Icons.volume_off),
             onPressed: () => setState(() => _voiceReplyEnabled = !_voiceReplyEnabled),
+          ),
+          IconButton(
+            tooltip: 'Vision (Camera / Photo)',
+            icon: const Icon(Icons.camera_alt_outlined),
+            onPressed: _loading ? null : _openVisionSheet,
           ),
           IconButton(
             tooltip: 'Server Settings',
