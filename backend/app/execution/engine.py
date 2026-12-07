@@ -8,7 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.planner import extract_template_step_refs
 from app.agent.responder import synthesize_reply
 from app.core.config import settings
+from app.context.conversation_context import ConversationContextManager
+from app.core.security import AuthenticatedPrincipal
 from app.core.state_machine import transition_task
+from app.db.models.conversation import MessageRole
 from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.execution.registry import tool_registry
 from app.schemas.task import StepStatus, TaskStatus
@@ -329,6 +332,34 @@ async def execute_approved_task(
             },
         )
     )
+
+    if task.conversation_id and task.user_id:
+        conv_mgr = ConversationContextManager(db)
+        principal = AuthenticatedPrincipal(user_id=task.user_id, device_id=task.device_id)
+        tool_summaries = []
+        for out in step_outputs:
+            data = out.get("output") if isinstance(out.get("output"), dict) else {}
+            snippet = str(data.get("content", ""))[:300]
+            if snippet:
+                tool_summaries.append(f"[{out.get('tool_id')}:{out.get('status')}] {snippet}")
+        if tool_summaries:
+            await conv_mgr.append_message(
+                principal=principal,
+                conversation_id=task.conversation_id,
+                role=MessageRole.TOOL,
+                content="\n".join(tool_summaries),
+                metadata={"task_id": task.id},
+                commit=False,
+            )
+        if reply:
+            await conv_mgr.append_message(
+                principal=principal,
+                conversation_id=task.conversation_id,
+                role=MessageRole.ASSISTANT,
+                content=reply,
+                metadata={"task_id": task.id, "status": final_status.value},
+                commit=False,
+            )
     await db.commit()
     await db.refresh(task)
     return task

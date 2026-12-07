@@ -52,6 +52,7 @@ class TaskCreate(BaseModel):
     input_mode: str = "text"
     language: str | None = None
     execution_mode: str = "supervised"
+    conversation_id: UUID | None = None
 
 
 class TaskApproveRequest(BaseModel):
@@ -69,6 +70,7 @@ class TaskResponse(BaseModel):
     created_at: datetime
     approval_hash: str | None = None
     clarification_question: str | None = None
+    conversation_id: UUID | None = None
 
 
 class TaskStepResponse(BaseModel):

@@ -1,8 +1,11 @@
+import inspect
 from uuid import UUID
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.context.builder import ContextBuilder
+from app.context.conversation_context import ConversationContextManager
 from app.core.authorization import require_owned_task
 from app.core.policy import (
     build_confirmation_summary,
@@ -12,6 +15,7 @@ from app.core.policy import (
 )
 from app.core.security import AuthenticatedPrincipal, get_current_principal
 from app.core.state_machine import transition_task
+from app.db.models.conversation import MessageRole
 from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.db.session import get_db
 from app.schemas.task import (
@@ -29,7 +33,38 @@ from app.schemas.task import (
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
-async def _run_planning(task: AgentTask, db: AsyncSession) -> TaskResponse:
+def _task_response(
+    task: AgentTask,
+    *,
+    approval_hash: str | None = None,
+    clarification_question: str | None = None,
+) -> TaskResponse:
+    return TaskResponse(
+        task_id=UUID(task.id),
+        status=TaskStatus(task.status),
+        objective=task.objective,
+        created_at=task.created_at,
+        approval_hash=approval_hash,
+        clarification_question=clarification_question,
+        conversation_id=UUID(task.conversation_id) if task.conversation_id else None,
+    )
+
+
+async def _load_session_data(task_id: str, db: AsyncSession) -> dict:
+    res = await db.execute(
+        select(TaskEvent)
+        .where(TaskEvent.task_id == task_id, TaskEvent.event_type == "task.received")
+        .order_by(TaskEvent.created_at.asc())
+    )
+    ev = res.scalars().first()
+    return dict(ev.details_json) if ev and isinstance(ev.details_json, dict) else {}
+
+
+async def _run_planning(
+    task: AgentTask,
+    db: AsyncSession,
+    principal: AuthenticatedPrincipal,
+) -> TaskResponse:
     from app.agent.planner import plan_validator, planner
     from app.execution.engine import execute_approved_task
     from app.execution.registry import tool_registry
@@ -38,7 +73,23 @@ async def _run_planning(task: AgentTask, db: AsyncSession) -> TaskResponse:
     transition_task(task, TaskStatus.PLANNING)
     await db.flush()
 
-    plan = await planner.create_plan(task.instruction, tool_registry.metadata())
+    session_data = await _load_session_data(task.id, db)
+    built_context = await ContextBuilder(db).build(
+        principal=principal,
+        instruction=task.instruction,
+        conversation_id=task.conversation_id,
+        session_data=session_data,
+    )
+
+    sig = inspect.signature(planner.create_plan)
+    if "built_context" in sig.parameters:
+        plan = await planner.create_plan(
+            task.instruction,
+            tool_registry.metadata(),
+            built_context=built_context,
+        )
+    else:
+        plan = await planner.create_plan(task.instruction, tool_registry.metadata())
 
     transition_task(task, TaskStatus.VALIDATING)
     plan_validator.validate(plan, tool_registry)
@@ -54,18 +105,25 @@ async def _run_planning(task: AgentTask, db: AsyncSession) -> TaskResponse:
                 task_id=task.id,
                 event_type="task.clarification_requested",
                 actor="planner",
-                details_json={"question": question, "objective": plan.objective},
+                details_json={
+                    "question": question,
+                    "objective": plan.objective,
+                    "context_selection": built_context.selection_metadata,
+                },
             )
         )
+        if task.conversation_id:
+            await ConversationContextManager(db).append_message(
+                principal=principal,
+                conversation_id=task.conversation_id,
+                role=MessageRole.ASSISTANT,
+                content=question,
+                metadata={"task_id": task.id, "type": "clarification_question"},
+                commit=False,
+            )
         await db.commit()
         await db.refresh(task)
-        return TaskResponse(
-            task_id=UUID(task.id),
-            status=TaskStatus(task.status),
-            objective=task.objective,
-            created_at=task.created_at,
-            clarification_question=question,
-        )
+        return _task_response(task, clarification_question=question)
 
     needs_approval = requires_user_approval(plan.steps, tool_registry)
     step_rows: list[TaskStep] = []
@@ -101,6 +159,7 @@ async def _run_planning(task: AgentTask, db: AsyncSession) -> TaskResponse:
                 "auto_approved": not needs_approval,
                 "approval_hash": approval_hash,
                 "confirmation_summary": confirmation_summary,
+                "context_selection": built_context.selection_metadata,
             },
         )
     )
@@ -124,13 +183,7 @@ async def _run_planning(task: AgentTask, db: AsyncSession) -> TaskResponse:
         await db.commit()
         await db.refresh(task)
 
-    return TaskResponse(
-        task_id=UUID(task.id),
-        status=TaskStatus(task.status),
-        objective=task.objective,
-        created_at=task.created_at,
-        approval_hash=approval_hash,
-    )
+    return _task_response(task, approval_hash=approval_hash)
 
 
 @router.post("", response_model=TaskResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -139,9 +192,20 @@ async def create_task(
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ):
+    conv_id: str | None = None
+    if payload.conversation_id is not None:
+        conv = await ConversationContextManager(db).resolve_conversation(
+            principal=principal,
+            conversation_id=payload.conversation_id,
+            create_if_missing=False,
+        )
+        assert conv is not None
+        conv_id = conv.id
+
     task = AgentTask(
         user_id=principal.user_id,
         device_id=principal.device_id,
+        conversation_id=conv_id,
         instruction=payload.instruction,
         status=TaskStatus.RECEIVED.value,
     )
@@ -159,15 +223,21 @@ async def create_task(
         },
     )
     db.add(event)
+
+    if conv_id is not None:
+        await ConversationContextManager(db).append_message(
+            principal=principal,
+            conversation_id=conv_id,
+            role=MessageRole.USER,
+            content=payload.instruction,
+            metadata={"task_id": task.id},
+            commit=False,
+        )
+
     await db.commit()
     await db.refresh(task)
 
-    return TaskResponse(
-        task_id=UUID(task.id),
-        status=TaskStatus(task.status),
-        objective=task.objective,
-        created_at=task.created_at,
-    )
+    return _task_response(task)
 
 
 @router.get("", response_model=list[TaskResponse])
@@ -181,16 +251,7 @@ async def list_tasks(
         .order_by(AgentTask.created_at.desc())
         .limit(20)
     )
-    tasks = result.scalars().all()
-    return [
-        TaskResponse(
-            task_id=UUID(t.id),
-            status=TaskStatus(t.status),
-            objective=t.objective,
-            created_at=t.created_at,
-        )
-        for t in tasks
-    ]
+    return [_task_response(t) for t in result.scalars().all()]
 
 
 @router.get("/{task_id}", response_model=TaskResponse)
@@ -200,12 +261,7 @@ async def get_task(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ):
     task = await require_owned_task(db, task_id, principal)
-    return TaskResponse(
-        task_id=UUID(task.id),
-        status=TaskStatus(task.status),
-        objective=task.objective,
-        created_at=task.created_at,
-    )
+    return _task_response(task)
 
 
 @router.get("/{task_id}/steps", response_model=list[TaskStepResponse])
@@ -279,12 +335,7 @@ async def cancel_task(
     await db.commit()
     await db.refresh(task)
 
-    return TaskResponse(
-        task_id=UUID(task.id),
-        status=TaskStatus(task.status),
-        objective=task.objective,
-        created_at=task.created_at,
-    )
+    return _task_response(task)
 
 
 @router.post("/{task_id}/plan", response_model=TaskResponse)
@@ -294,7 +345,7 @@ async def plan_task(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ):
     task = await require_owned_task(db, task_id, principal)
-    return await _run_planning(task, db)
+    return await _run_planning(task, db, principal)
 
 
 @router.post("/{task_id}/clarify", response_model=TaskResponse)
@@ -325,8 +376,17 @@ async def clarify_task(
             details_json={"answer": answer},
         )
     )
+    if task.conversation_id:
+        await ConversationContextManager(db).append_message(
+            principal=principal,
+            conversation_id=task.conversation_id,
+            role=MessageRole.USER,
+            content=answer,
+            metadata={"task_id": task.id, "type": "clarification_answer"},
+            commit=False,
+        )
     await db.flush()
-    return await _run_planning(task, db)
+    return await _run_planning(task, db, principal)
 
 
 @router.post("/{task_id}/approve", response_model=TaskResponse)
@@ -394,13 +454,7 @@ async def approve_task(
     await db.flush()
 
     task = await execute_approved_task(task, db)
-    return TaskResponse(
-        task_id=UUID(task.id),
-        status=TaskStatus(task.status),
-        objective=task.objective,
-        created_at=task.created_at,
-        approval_hash=current_hash,
-    )
+    return _task_response(task, approval_hash=current_hash)
 
 
 @router.post("/{task_id}/reject", response_model=TaskResponse)
@@ -428,9 +482,4 @@ async def reject_task(
     await db.commit()
     await db.refresh(task)
 
-    return TaskResponse(
-        task_id=UUID(task.id),
-        status=TaskStatus(task.status),
-        objective=task.objective,
-        created_at=task.created_at,
-    )
+    return _task_response(task)
