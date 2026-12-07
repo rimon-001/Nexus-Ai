@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.db.base import Base
 from app.db.models import identity as _identity_models  # noqa: F401
 from app.db.models import task as _task_models  # noqa: F401
+from app.db.models import memory as _memory_models  # noqa: F401
 from app.db.models.identity import ensure_default_principal
 from app.db.session import AsyncSessionLocal, engine
 

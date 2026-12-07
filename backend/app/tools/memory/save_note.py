@@ -1,50 +1,79 @@
-import json
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from pydantic import BaseModel, Field
 
+from app.context.memory_retrieval import MemoryService
+from app.core.security import AuthenticatedPrincipal
+from app.db.models.memory import MemoryCategory, MemorySensitivity
+from app.db.session import AsyncSessionLocal
 from app.schemas.task import RiskLevel
 from app.tools.base import ToolContext, ToolResult
 
 
 class SaveNoteArgs(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=160)
     content: str = Field(min_length=1, max_length=10_000)
     tags: list[str] = Field(default_factory=list)
+    category: MemoryCategory = MemoryCategory.EXPLICIT_NOTE
+    sensitivity: MemorySensitivity | None = None
+    ttl_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class SaveNoteTool:
     tool_id = "memory.save_note"
-    version = "1.0.0"
-    description = "Save a persistent personal note or fact into NEXUS long-term memory."
+    version = "2.0.0"
+    description = "Save a user-scoped persistent note or fact into NEXUS long-term memory."
     risk_level = RiskLevel.MEDIUM
-
-    def _memory_file(self, workspace_root: str) -> Path:
-        mem_dir = Path(workspace_root).resolve().parent / "memory"
-        mem_dir.mkdir(parents=True, exist_ok=True)
-        return mem_dir / "notes.json"
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         SaveNoteArgs.model_validate(arguments)
 
     async def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        if not context.user_id:
+            return ToolResult(success=False, data={}, error_code="UNAUTHORIZED_MEMORY_ACCESS")
+
         args = SaveNoteArgs.model_validate(arguments)
+        principal = AuthenticatedPrincipal(user_id=context.user_id)
+
         try:
-            mem_file = self._memory_file(context.workspace_root)
-            notes = json.loads(mem_file.read_text(encoding="utf-8")) if mem_file.exists() else []
-            entry = {
-                "id": len(notes) + 1,
-                "title": args.title,
-                "content": args.content,
-                "tags": args.tags,
-                "saved_at": datetime.now(timezone.utc).isoformat(),
+            if context.db is not None:
+                entry = await MemoryService(context.db).create_entry(
+                    principal=principal,
+                    title=args.title,
+                    content=args.content,
+                    tags=args.tags,
+                    category=args.category,
+                    sensitivity=args.sensitivity,
+                    ttl_days=args.ttl_days,
+                    commit=False,
+                )
+            else:
+                async with AsyncSessionLocal() as session:
+                    entry = await MemoryService(session).create_entry(
+                        principal=principal,
+                        title=args.title,
+                        content=args.content,
+                        tags=args.tags,
+                        category=args.category,
+                        sensitivity=args.sensitivity,
+                        ttl_days=args.ttl_days,
+                        commit=True,
+                    )
+
+            saved = {
+                "id": entry.id,
+                "title": entry.title,
+                "category": entry.category,
+                "sensitivity": entry.sensitivity,
+                "tags": entry.tags_json,
+                "saved_at": entry.created_at.isoformat(),
+                "expires_at": entry.expires_at.isoformat() if entry.expires_at else None,
             }
-            notes.append(entry)
-            mem_file.write_text(json.dumps(notes, indent=2, ensure_ascii=False), encoding="utf-8")
-            return ToolResult(success=True, data={"saved": entry, "content": f"Saved memory: {args.title}"})
+            return ToolResult(
+                success=True,
+                data={"saved": saved, "content": f"Saved memory: {entry.title}"},
+            )
         except Exception:
             return ToolResult(success=False, data={}, error_code="MEMORY_SAVE_FAILED")
 
     async def verify(self, arguments: dict[str, Any], result: ToolResult, context: ToolContext) -> bool:
-        return result.success and "saved" in result.data
+        return result.success and isinstance(result.data.get("saved"), dict) and bool(result.data["saved"].get("id"))

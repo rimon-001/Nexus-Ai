@@ -1,5 +1,9 @@
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
+from app.db.base import Base
+from app.db.models.identity import DEFAULT_LOCAL_USER_ID, ensure_default_principal
 from app.execution.registry import tool_registry
 from app.schemas.task import RiskLevel
 from app.tools.base import ToolContext
@@ -10,10 +14,16 @@ from app.tools.memory.save_note import SaveNoteTool
 from app.tools.memory.search_notes import SearchNotesTool
 
 
-def _ctx(tmp_path) -> ToolContext:
+def _ctx(tmp_path, *, user_id: str | None = DEFAULT_LOCAL_USER_ID, db=None) -> ToolContext:
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir(parents=True, exist_ok=True)
-    return ToolContext(task_id="test-task", step_id="test-step", workspace_root=str(sandbox))
+    return ToolContext(
+        task_id="test-task",
+        step_id="test-step",
+        workspace_root=str(sandbox),
+        user_id=user_id,
+        db=db,
+    )
 
 
 @pytest.mark.anyio
@@ -38,19 +48,36 @@ async def test_list_dir_and_append_text(tmp_path):
 
 @pytest.mark.anyio
 async def test_memory_save_and_search(tmp_path):
-    ctx = _ctx(tmp_path)
-    save_tool = SaveNoteTool()
-    search_tool = SearchNotesTool()
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'tools_mem.db'}"
+    eng = create_async_engine(db_url, echo=False, poolclass=NullPool)
+    session_local = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
 
-    save_args = {"title": "Demo Day", "content": "Friday at 4 PM", "tags": ["nexus"]}
-    save_res = await save_tool.execute(save_args, ctx)
-    assert save_res.success is True
-    assert await save_tool.verify(save_args, save_res, ctx) is True
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with session_local() as db:
+        await ensure_default_principal(db)
+        await db.commit()
 
-    search_res = await search_tool.execute({"query": "Friday"}, ctx)
-    assert search_res.success is True
-    assert len(search_res.data["matches"]) == 1
-    assert "Demo Day" in search_res.data["content"]
+        ctx = _ctx(tmp_path, user_id=DEFAULT_LOCAL_USER_ID, db=db)
+        save_tool = SaveNoteTool()
+        search_tool = SearchNotesTool()
+
+        save_args = {"title": "Demo Day", "content": "Friday at 4 PM", "tags": ["nexus"]}
+        save_res = await save_tool.execute(save_args, ctx)
+        assert save_res.success is True
+        assert await save_tool.verify(save_args, save_res, ctx) is True
+
+        search_res = await search_tool.execute({"query": "Friday"}, ctx)
+        assert search_res.success is True
+        assert len(search_res.data["matches"]) == 1
+        assert "Demo Day" in search_res.data["content"]
+
+        # Empty query never dumps the memory store
+        empty_res = await search_tool.execute({"query": ""}, ctx)
+        assert empty_res.success is True
+        assert empty_res.data["matches"] == []
+
+    await eng.dispose()
 
 
 @pytest.mark.anyio

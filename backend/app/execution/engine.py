@@ -232,6 +232,7 @@ async def execute_approved_task(
                 step_id=step.id,
                 workspace_root=settings.workspace_root,
                 user_id=task.user_id,
+                db=db,
             )
 
             try:

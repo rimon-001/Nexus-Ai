@@ -10,6 +10,7 @@ class ToolContext:
     step_id: str
     workspace_root: str
     user_id: str | None = None
+    db: Any = None
 
 
 @dataclass

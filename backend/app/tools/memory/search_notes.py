@@ -1,49 +1,76 @@
-import json
-from pathlib import Path
 from typing import Any
 from pydantic import BaseModel, Field
 
+from app.context.memory_retrieval import MemoryRetrievalService
+from app.core.security import AuthenticatedPrincipal
+from app.db.session import AsyncSessionLocal
 from app.schemas.task import RiskLevel
 from app.tools.base import ToolContext, ToolResult
 
 
 class SearchNotesArgs(BaseModel):
     query: str = Field(default="", max_length=200)
+    limit: int = Field(default=5, ge=1, le=10)
 
 
 class SearchNotesTool:
     tool_id = "memory.search_notes"
-    version = "1.0.0"
-    description = "Search saved notes and facts in NEXUS long-term memory by keyword."
+    version = "2.0.0"
+    description = "Search the authenticated user's saved notes and memories by keyword (bounded)."
     risk_level = RiskLevel.LOW
-
-    def _memory_file(self, workspace_root: str) -> Path:
-        return Path(workspace_root).resolve().parent / "memory" / "notes.json"
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         SearchNotesArgs.model_validate(arguments)
 
     async def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        if not context.user_id:
+            return ToolResult(success=False, data={}, error_code="UNAUTHORIZED_MEMORY_ACCESS")
+
         args = SearchNotesArgs.model_validate(arguments)
+        q = args.query.strip()
+        if not q:
+            return ToolResult(
+                success=True,
+                data={
+                    "matches": [],
+                    "content": "Please provide a specific keyword to search your memories.",
+                },
+            )
+
+        principal = AuthenticatedPrincipal(user_id=context.user_id)
         try:
-            mem_file = self._memory_file(context.workspace_root)
-            if not mem_file.exists():
-                return ToolResult(success=True, data={"matches": [], "content": "No memories saved yet."})
+            if context.db is not None:
+                candidates = await MemoryRetrievalService(context.db).retrieve(
+                    principal=principal,
+                    query=q,
+                    limit=args.limit,
+                    token_budget=1200,
+                )
+            else:
+                async with AsyncSessionLocal() as session:
+                    candidates = await MemoryRetrievalService(session).retrieve(
+                        principal=principal,
+                        query=q,
+                        limit=args.limit,
+                        token_budget=1200,
+                    )
 
-            notes = json.loads(mem_file.read_text(encoding="utf-8"))
-            q = args.query.strip().lower()
             matches = [
-                n for n in notes
-                if not q
-                or q in n["title"].lower()
-                or q in n["content"].lower()
-                or any(q in t.lower() for t in n.get("tags", []))
+                {
+                    "id": c.id,
+                    "title": c.title,
+                    "content": c.content,
+                    "category": c.category,
+                    "tags": list(c.tags),
+                    "source": c.source,
+                    "score": c.score,
+                }
+                for c in candidates
             ]
-
             summary = (
                 "; ".join(f"{m['title']}: {m['content']}" for m in matches)
                 if matches
-                else f"No memories found for {args.query}."
+                else f"No memories found for {q}."
             )
             return ToolResult(success=True, data={"matches": matches, "content": summary})
         except Exception:
