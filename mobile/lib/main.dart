@@ -1,18 +1,40 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+typedef ApiKeyReader = Future<String?> Function();
+typedef ApiKeyWriter = Future<void> Function(String value);
+typedef ExternalUrlLauncher = Future<bool> Function(Uri uri);
 
 void main() {
   runApp(const NexusApp());
 }
 
 class NexusApp extends StatelessWidget {
-  const NexusApp({super.key});
+  final http.Client? httpClient;
+  final ApiKeyReader? apiKeyReader;
+  final ApiKeyWriter? apiKeyWriter;
+  final ExternalUrlLauncher? urlLauncher;
+  final bool enableVoicePlugins;
+  final String? initialBaseUrl;
+  final String? initialApiKey;
+
+  const NexusApp({
+    super.key,
+    this.httpClient,
+    this.apiKeyReader,
+    this.apiKeyWriter,
+    this.urlLauncher,
+    this.enableVoicePlugins = true,
+    this.initialBaseUrl,
+    this.initialApiKey,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -26,13 +48,38 @@ class NexusApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
-      home: const NexusDashboard(),
+      home: NexusDashboard(
+        httpClient: httpClient,
+        apiKeyReader: apiKeyReader,
+        apiKeyWriter: apiKeyWriter,
+        urlLauncher: urlLauncher,
+        enableVoicePlugins: enableVoicePlugins,
+        initialBaseUrl: initialBaseUrl,
+        initialApiKey: initialApiKey,
+      ),
     );
   }
 }
 
 class NexusDashboard extends StatefulWidget {
-  const NexusDashboard({super.key});
+  final http.Client? httpClient;
+  final ApiKeyReader? apiKeyReader;
+  final ApiKeyWriter? apiKeyWriter;
+  final ExternalUrlLauncher? urlLauncher;
+  final bool enableVoicePlugins;
+  final String? initialBaseUrl;
+  final String? initialApiKey;
+
+  const NexusDashboard({
+    super.key,
+    this.httpClient,
+    this.apiKeyReader,
+    this.apiKeyWriter,
+    this.urlLauncher,
+    this.enableVoicePlugins = true,
+    this.initialBaseUrl,
+    this.initialApiKey,
+  });
 
   @override
   State<NexusDashboard> createState() => _NexusDashboardState();
@@ -43,15 +90,19 @@ class _NexusDashboardState extends State<NexusDashboard> {
     'API_URL',
     defaultValue: 'http://127.0.0.1:8000/api/v1',
   );
+  static const String _defaultApiKey = String.fromEnvironment(
+    'NEXUS_API_KEY',
+    defaultValue: '',
+  );
+  static const String _secureKeyName = 'nexus_api_key';
 
-  String _baseUrl = _defaultApiUrl;
-  String _apiKey = const String.fromEnvironment('NEXUS_API_KEY', defaultValue: '');
+  final FlutterSecureStorage _secureStorage = const FlutterSecureStorage();
+  late final http.Client _client;
+  late String _baseUrl;
+  late String _apiKey;
 
-  Map<String, String> _headers({bool json = false}) => {
-        if (json) 'Content-Type': 'application/json',
-        if (_apiKey.isNotEmpty) 'X-NEXUS-KEY': _apiKey,
-      };
   final TextEditingController _controller = TextEditingController();
+  final TextEditingController _clarifyController = TextEditingController();
   final SpeechToText _speech = SpeechToText();
   final ImagePicker _picker = ImagePicker();
   final FlutterTts _tts = FlutterTts();
@@ -71,18 +122,100 @@ class _NexusDashboardState extends State<NexusDashboard> {
   @override
   void initState() {
     super.initState();
+    _client = widget.httpClient ?? http.Client();
+    _baseUrl = widget.initialBaseUrl ?? _defaultApiUrl;
+    _apiKey = widget.initialApiKey ?? _defaultApiKey;
     _initApp();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _clarifyController.dispose();
+    if (widget.httpClient == null) {
+      _client.close();
+    }
+    super.dispose();
+  }
+
+  Map<String, String> _headers({bool json = false}) => {
+        if (json) 'Content-Type': 'application/json',
+        if (_apiKey.isNotEmpty) 'X-NEXUS-KEY': _apiKey,
+      };
+
+  Future<String?> _readStoredApiKey() async {
+    if (widget.apiKeyReader != null) {
+      return widget.apiKeyReader!();
+    }
+    try {
+      return await _secureStorage.read(key: _secureKeyName);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _writeStoredApiKey(String value) async {
+    if (widget.apiKeyWriter != null) {
+      await widget.apiKeyWriter!(value);
+      return;
+    }
+    try {
+      await _secureStorage.write(key: _secureKeyName, value: value);
+    } catch (_) {}
+  }
+
+  Future<bool> _launchExternal(Uri uri) async {
+    if (widget.urlLauncher != null) {
+      return widget.urlLauncher!(uri);
+    }
+    return launchUrl(uri, mode: LaunchMode.externalApplication);
+  }
+
+  bool _isCleartextRemoteUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'http') return false;
+    final host = uri.host;
+    return host != 'localhost' &&
+        host != '127.0.0.1' &&
+        host != '10.0.2.2' &&
+        !host.startsWith('192.168.') &&
+        !host.startsWith('10.');
   }
 
   Future<void> _initApp() async {
     final prefs = await SharedPreferences.getInstance();
     final savedUrl = prefs.getString('nexus_api_url');
-    final savedKey = prefs.getString('nexus_api_key');
+    String? savedKey = await _readStoredApiKey();
+
+    // One-time migration from legacy plaintext SharedPreferences to secure storage
+    final legacyKey = prefs.getString(_secureKeyName);
+    if ((savedKey == null || savedKey.trim().isEmpty) &&
+        legacyKey != null &&
+        legacyKey.trim().isNotEmpty) {
+      savedKey = legacyKey.trim();
+      await _writeStoredApiKey(savedKey);
+      await prefs.remove(_secureKeyName);
+    } else if (legacyKey != null) {
+      await prefs.remove(_secureKeyName);
+    }
+
+    if (!mounted) return;
     setState(() {
-      if (savedUrl != null && savedUrl.trim().isNotEmpty) _baseUrl = savedUrl.trim();
-      if (savedKey != null && savedKey.trim().isNotEmpty) _apiKey = savedKey.trim();
+      if (widget.initialBaseUrl == null &&
+          savedUrl != null &&
+          savedUrl.trim().isNotEmpty) {
+        _baseUrl = savedUrl.trim();
+      }
+      if (widget.initialApiKey == null &&
+          savedKey != null &&
+          savedKey.trim().isNotEmpty) {
+        _apiKey = savedKey.trim();
+      }
     });
-    await _initVoice();
+
+    if (widget.enableVoicePlugins) {
+      await _initVoice();
+    }
     await _fetchTasks();
   }
 
@@ -100,7 +233,8 @@ class _NexusDashboardState extends State<NexusDashboard> {
               controller: urlController,
               decoration: const InputDecoration(
                 labelText: 'Backend API URL',
-                hintText: 'http://192.168.0.140:8000/api/v1',
+                hintText: 'https://your-server/api/v1',
+                helperText: 'Emulator: http://10.0.2.2:8000/api/v1 | Release: HTTPS',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -110,6 +244,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
               obscureText: true,
               decoration: const InputDecoration(
                 labelText: 'API Key (X-NEXUS-KEY)',
+                helperText: 'Stored in platform secure keystore',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -129,13 +264,19 @@ class _NexusDashboardState extends State<NexusDashboard> {
     );
 
     if (saved == true && urlController.text.trim().isNotEmpty) {
+      final newUrl = urlController.text.trim();
+      final newKey = keyController.text.trim();
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('nexus_api_url', urlController.text.trim());
-      await prefs.setString('nexus_api_key', keyController.text.trim());
+      await prefs.setString('nexus_api_url', newUrl);
+      await prefs.remove(_secureKeyName);
+      await _writeStoredApiKey(newKey);
+      if (!mounted) return;
       setState(() {
-        _baseUrl = urlController.text.trim();
-        _apiKey = keyController.text.trim();
-        _error = null;
+        _baseUrl = newUrl;
+        _apiKey = newKey;
+        _error = _isCleartextRemoteUrl(newUrl)
+            ? 'Warning: avoid sending X-NEXUS-KEY over unencrypted remote HTTP. Use HTTPS.'
+            : null;
       });
       await _fetchTasks();
     }
@@ -180,7 +321,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     });
 
     await _speech.listen(
-      localeId: _localeId,
+      listenOptions: SpeechListenOptions(localeId: _localeId),
       onResult: (result) {
         setState(() {
           _controller.text = result.recognizedWords;
@@ -190,7 +331,9 @@ class _NexusDashboardState extends State<NexusDashboard> {
   }
 
   Future<void> _speak(String text) async {
-    if (!_voiceReplyEnabled || text.trim().isEmpty) return;
+    if (!widget.enableVoicePlugins || !_voiceReplyEnabled || text.trim().isEmpty) {
+      return;
+    }
     try {
       await _tts.setLanguage(_localeId == 'bn_BD' ? 'bn-BD' : 'en-US');
       await _tts.speak(text);
@@ -199,16 +342,20 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
   Future<void> _fetchTasks() async {
     try {
-      final res = await http.get(Uri.parse('$_baseUrl/tasks'), headers: _headers());
+      final res = await _client.get(Uri.parse('$_baseUrl/tasks'), headers: _headers());
+      if (!mounted) return;
       if (res.statusCode == 200) {
         setState(() {
           _tasks = jsonDecode(res.body) as List<dynamic>;
-          _error = null;
+          if (_error != null && !_error!.startsWith('Warning:')) {
+            _error = null;
+          }
         });
-      } else if (res.statusCode == 401) {
-        setState(() => _error = 'Unauthorized: set your API Key in Settings.');
+      } else if (res.statusCode == 401 || res.statusCode == 503) {
+        setState(() => _error = 'Unauthorized: check your API Key in Settings.');
       }
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() => _error = 'Cannot reach backend at $_baseUrl');
     }
   }
@@ -229,7 +376,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     });
 
     try {
-      final createRes = await http.post(
+      final createRes = await _client.post(
         Uri.parse('$_baseUrl/tasks'),
         headers: _headers(json: true),
         body: jsonEncode({
@@ -245,7 +392,10 @@ class _NexusDashboardState extends State<NexusDashboard> {
       final created = jsonDecode(createRes.body) as Map<String, dynamic>;
       final taskId = created['task_id'] as String;
 
-      final planRes = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/plan'), headers: _headers());
+      final planRes = await _client.post(
+        Uri.parse('$_baseUrl/tasks/$taskId/plan'),
+        headers: _headers(),
+      );
       if (planRes.statusCode != 200) {
         throw Exception('Plan failed: ${planRes.body}');
       }
@@ -257,18 +407,48 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
       if (planned['status'] == 'completed') {
         final reply = _extractReply();
-        if (reply != null) {
-          await _speak(reply);
-        } else {
-          await _speak('Task completed automatically.');
-        }
+        await _speak(reply ?? 'Task completed automatically.');
+      } else if (planned['status'] == 'awaiting_clarification') {
+        final q = _extractClarificationQuestion();
+        await _speak(q ?? 'Clarification needed.');
       } else {
         await _speak('Plan ready for approval.');
       }
     } catch (e) {
-      setState(() => _error = e.toString());
+      if (mounted) setState(() => _error = e.toString());
     } finally {
-      setState(() => _loading = false);
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _submitClarification() async {
+    if (_selectedTask == null) return;
+    final answer = _clarifyController.text.trim();
+    if (answer.isEmpty) return;
+
+    final taskId = _selectedTask!['task_id'] as String;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      final res = await _client.post(
+        Uri.parse('$_baseUrl/tasks/$taskId/clarify'),
+        headers: _headers(json: true),
+        body: jsonEncode({'answer': answer}),
+      );
+      if (res.statusCode != 200) {
+        throw Exception('Clarification failed: ${res.body}');
+      }
+      final updated = jsonDecode(res.body) as Map<String, dynamic>;
+      _clarifyController.clear();
+      await _selectTask(updated);
+      await _fetchTasks();
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -282,10 +462,11 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
     try {
       final responses = await Future.wait([
-        http.get(Uri.parse('$_baseUrl/tasks/$taskId/steps'), headers: _headers()),
-        http.get(Uri.parse('$_baseUrl/tasks/$taskId/events'), headers: _headers()),
+        _client.get(Uri.parse('$_baseUrl/tasks/$taskId/steps'), headers: _headers()),
+        _client.get(Uri.parse('$_baseUrl/tasks/$taskId/events'), headers: _headers()),
       ]);
 
+      if (!mounted) return;
       setState(() {
         if (responses[0].statusCode == 200) {
           _selectedSteps = jsonDecode(responses[0].body) as List<dynamic>;
@@ -297,9 +478,101 @@ class _NexusDashboardState extends State<NexusDashboard> {
     } catch (_) {}
   }
 
+  String? _resolveApprovalHash() {
+    final direct = _selectedTask?['approval_hash'];
+    if (direct is String && direct.isNotEmpty) return direct;
+    for (final e in _selectedEvents.reversed) {
+      if (e['event_type'] == 'task.planned') {
+        final details = e['details'] as Map<String, dynamic>? ?? {};
+        final hash = details['approval_hash'];
+        if (hash is String && hash.isNotEmpty) return hash;
+      }
+    }
+    return null;
+  }
+
+  String _formatStepPayload(Map<String, dynamic> step) {
+    final args = step['arguments'];
+    if (args is! Map || args.isEmpty) return '';
+    final parts = <String>[];
+    if (args['phone_number'] != null) parts.add('Recipient: ${args['phone_number']}');
+    if (args['message'] != null && args['message'].toString().isNotEmpty) {
+      parts.add('Message: "${args['message']}"');
+    }
+    if (args['url'] != null) parts.add('URL: ${args['url']}');
+    if (args['path'] != null) parts.add('Path: ${args['path']}');
+    if (args['title'] != null) parts.add('Title: ${args['title']}');
+    return parts.join('\n');
+  }
+
+  Future<bool> _confirmHighRiskActions() async {
+    final highRiskSteps = _selectedSteps.where((s) {
+      final toolId = s['tool_id']?.toString() ?? '';
+      final risk = s['risk_level']?.toString() ?? '';
+      return risk == 'high' || toolId == 'device.call' || toolId == 'device.sms';
+    }).toList();
+
+    if (highRiskSteps.isEmpty) return true;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm Device Action'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Review the exact action details below before proceeding:',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 10),
+              ...highRiskSteps.map((s) {
+                final map = s as Map<String, dynamic>;
+                final details = _formatStepPayload(map);
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Action: ${map['tool_id']}'),
+                      if (details.isNotEmpty) Text(details),
+                    ],
+                  ),
+                );
+              }),
+              const Text(
+                'Note: NEXUS will open your phone dialer or SMS composer. You must tap Call/Send yourself.',
+                style: TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Confirm Action'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
   Future<void> _decide(String action) async {
     if (_selectedTask == null) return;
+    if (action == 'approve') {
+      final ok = await _confirmHighRiskActions();
+      if (!ok) return;
+    }
+
     final taskId = _selectedTask!['task_id'] as String;
+    final approvalHash = _resolveApprovalHash();
 
     setState(() {
       _loading = true;
@@ -307,7 +580,19 @@ class _NexusDashboardState extends State<NexusDashboard> {
     });
 
     try {
-      final res = await http.post(Uri.parse('$_baseUrl/tasks/$taskId/$action'), headers: _headers());
+      final res = action == 'approve'
+          ? await _client.post(
+              Uri.parse('$_baseUrl/tasks/$taskId/approve'),
+              headers: _headers(json: true),
+              body: jsonEncode({
+                'approval_hash': ?approvalHash,
+              }),
+            )
+          : await _client.post(
+              Uri.parse('$_baseUrl/tasks/$taskId/$action'),
+              headers: _headers(),
+            );
+
       if (res.statusCode != 200) {
         throw Exception('$action failed: ${res.body}');
       }
@@ -317,26 +602,29 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
       if (action == 'approve') {
         final outputs = _extractOutputs();
+        String? clientNotice;
         for (final o in outputs) {
           final clientAction = o['data']['client_action'];
           if (clientAction is Map && clientAction['uri'] != null) {
             final uri = Uri.parse(clientAction['uri'].toString());
-            await launchUrl(uri, mode: LaunchMode.externalApplication);
+            await _launchExternal(uri);
+            final deliveryStatus = clientAction['delivery_status']?.toString();
+            if (deliveryStatus == 'dialer_opened') {
+              clientNotice = 'Opened phone dialer. Please place the call on your device.';
+            } else if (deliveryStatus == 'composer_opened') {
+              clientNotice = 'Opened SMS composer. Review and tap Send on your device.';
+            }
           }
         }
-        final reply = _extractReply();
-        if (reply != null) {
-          await _speak(reply);
-        } else {
-          await _speak('Task completed and verified.');
-        }
+        final reply = clientNotice ?? _extractReply() ?? 'Task completed and verified.';
+        await _speak(reply);
       } else {
         await _speak('Task rejected.');
       }
     } catch (e) {
-      setState(() => _error = e.toString());
+      if (mounted) setState(() => _error = e.toString());
     } finally {
-      setState(() => _loading = false);
+      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -385,7 +673,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
           ? 'image/png'
           : 'image/jpeg';
       final userPrompt = _controller.text.trim();
-      final res = await http.post(
+      final res = await _client.post(
         Uri.parse('$_baseUrl/vision/analyze'),
         headers: _headers(json: true),
         body: jsonEncode({
@@ -431,7 +719,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
         ),
       );
     } catch (e) {
-      setState(() => _error = e.toString());
+      if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -442,6 +730,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
       case 'completed':
         return Colors.greenAccent;
       case 'awaiting_approval':
+      case 'awaiting_clarification':
         return Colors.amberAccent;
       case 'failed':
       case 'cancelled':
@@ -449,6 +738,19 @@ class _NexusDashboardState extends State<NexusDashboard> {
       default:
         return Colors.cyanAccent;
     }
+  }
+
+  String? _extractClarificationQuestion() {
+    final direct = _selectedTask?['clarification_question'];
+    if (direct is String && direct.trim().isNotEmpty) return direct.trim();
+    for (final e in _selectedEvents.reversed) {
+      if (e['event_type'] == 'task.clarification_requested') {
+        final details = e['details'] as Map<String, dynamic>? ?? {};
+        final q = details['question'];
+        if (q is String && q.trim().isNotEmpty) return q.trim();
+      }
+    }
+    return null;
   }
 
   String? _extractReply() {
@@ -484,6 +786,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     final status = _selectedTask?['status']?.toString() ?? '';
     final outputs = _extractOutputs();
     final reply = _extractReply();
+    final clarificationQuestion = _extractClarificationQuestion();
 
     return Scaffold(
       appBar: AppBar(
@@ -596,23 +899,60 @@ class _NexusDashboardState extends State<NexusDashboard> {
                             decoration: BoxDecoration(
                               color: Colors.cyanAccent.withValues(alpha: 0.12),
                               borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.4)),
+                              border: Border.all(
+                                color: Colors.cyanAccent.withValues(alpha: 0.4),
+                              ),
                             ),
                             child: Text(reply, style: const TextStyle(fontSize: 14)),
                           ),
                         ],
+                        if (status == 'awaiting_clarification' &&
+                            clarificationQuestion != null) ...[
+                          const SizedBox(height: 10),
+                          Text(
+                            clarificationQuestion,
+                            style: const TextStyle(
+                              color: Colors.amberAccent,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _clarifyController,
+                                  enabled: !_loading,
+                                  decoration: const InputDecoration(
+                                    hintText: 'Provide clarification...',
+                                    border: OutlineInputBorder(),
+                                    isDense: true,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              FilledButton(
+                                onPressed: _loading ? null : _submitClarification,
+                                child: const Text('Reply'),
+                              ),
+                            ],
+                          ),
+                        ],
                         const SizedBox(height: 8),
-                        ..._selectedSteps.map(
-                          (s) => ListTile(
+                        ..._selectedSteps.map((s) {
+                          final map = s as Map<String, dynamic>;
+                          final payloadText = _formatStepPayload(map);
+                          return ListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,
                             leading: const Icon(Icons.build_circle_outlined),
-                            title: Text('${s['tool_id']} — ${s['description']}'),
+                            title: Text('${map['tool_id']} — ${map['description']}'),
                             subtitle: Text(
-                              'Risk: ${s['risk_level']} | Status: ${s['status']} | Verified: ${s['verification_status'] ?? 'pending'}',
+                              'Risk: ${map['risk_level']} | Status: ${map['status']} | Verified: ${map['verification_status'] ?? 'pending'}'
+                              '${payloadText.isNotEmpty ? '\n$payloadText' : ''}',
                             ),
-                          ),
-                        ),
+                          );
+                        }),
                         if (outputs.isNotEmpty) ...[
                           const Divider(),
                           const Text('Tool Output', style: TextStyle(fontWeight: FontWeight.bold)),

@@ -1,17 +1,22 @@
-# mobile
+# NEXUS AI Mobile Client (Flutter)
 
-A new Flutter project.
+## API Configuration by Environment
 
-## Getting Started
+| Target | Recommended `API_URL` | Transport Policy |
+| :--- | :--- | :--- |
+| Android Emulator | `http://10.0.2.2:8000/api/v1` | Loopback cleartext permitted via `network_security_config.xml` |
+| Physical Android Device (Local LAN Dev) | `http://<MAC_LAN_IP>:8000/api/v1` | Use `flutter run` or `flutter build apk --debug` (debug manifest enables LAN cleartext) |
+| Release / Production | `https://<YOUR_DOMAIN>/api/v1` | Release builds enforce HTTPS (`cleartextTrafficPermitted="false"`) |
 
-This project is a starting point for a Flutter application.
+Build example (local LAN debug APK):
 
-A few resources to get you started if this is your first Flutter project:
+    KEY=$(grep '^NEXUS_API_KEY=' ../backend/.env | tail -n 1 | cut -d '=' -f2-)
+    flutter build apk --debug \
+      --dart-define=API_URL=http://192.168.0.140:8000/api/v1 \
+      --dart-define=NEXUS_API_KEY="$KEY"
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## Credential Storage & Platform Limitations
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+* **API Key Storage:** `X-NEXUS-KEY` is stored in platform secure storage (`flutter_secure_storage`), not plaintext `SharedPreferences`. Legacy values are migrated automatically on launch.
+* **Voice Scope:** Button-activated speech-to-text and text-to-speech only. Background wake-word and always-listening are intentionally not enabled in v0.2/v0.3.
+* **Device Actions (`device.call` / `device.sms`):** Require explicit confirmation showing the exact recipient and message, and open the native Android dialer or SMS composer. Opening the dialer/composer is not reported as a completed call or sent message.
