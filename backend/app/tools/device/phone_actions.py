@@ -22,7 +22,7 @@ class SmsArgs(BaseModel):
 class OpenUrlTool:
     tool_id = "device.open_url"
     version = "1.0.0"
-    description = "Open a website URL in the user's mobile browser."
+    description = "Open a website URL in the user'\''s mobile browser."
     risk_level = RiskLevel.MEDIUM
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
@@ -46,9 +46,9 @@ class OpenUrlTool:
 
 class CallTool:
     tool_id = "device.call"
-    version = "1.0.0"
-    description = "Open the phone dialer with a specific phone number."
-    risk_level = RiskLevel.MEDIUM
+    version = "1.1.0"
+    description = "Open the phone dialer with a specific phone number (requires user to place call)."
+    risk_level = RiskLevel.HIGH
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         CallArgs.model_validate(arguments)
@@ -59,8 +59,14 @@ class CallTool:
         return ToolResult(
             success=True,
             data={
-                "client_action": {"type": "call", "uri": f"tel:{clean_num}"},
-                "content": f"Opening dialer for {clean_num}",
+                "client_action": {
+                    "type": "call",
+                    "uri": f"tel:{clean_num}",
+                    "recipient": clean_num,
+                    "requires_user_send": True,
+                    "delivery_status": "dialer_opened",
+                },
+                "content": f"Opened phone dialer for {clean_num}. Please confirm and place the call on your device.",
             },
         )
 
@@ -70,9 +76,9 @@ class CallTool:
 
 class SmsTool:
     tool_id = "device.sms"
-    version = "1.0.0"
-    description = "Open the SMS app with a pre-filled recipient and message."
-    risk_level = RiskLevel.MEDIUM
+    version = "1.1.0"
+    description = "Open the SMS composer with a pre-filled recipient and message (requires user to send)."
+    risk_level = RiskLevel.HIGH
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         SmsArgs.model_validate(arguments)
@@ -84,8 +90,15 @@ class SmsTool:
         return ToolResult(
             success=True,
             data={
-                "client_action": {"type": "sms", "uri": uri},
-                "content": f"Opening SMS to {clean_num}",
+                "client_action": {
+                    "type": "sms",
+                    "uri": uri,
+                    "recipient": clean_num,
+                    "message_preview": args.message,
+                    "requires_user_send": True,
+                    "delivery_status": "composer_opened",
+                },
+                "content": f"Opened SMS composer for {clean_num}. Please review and tap Send on your device.",
             },
         )
 

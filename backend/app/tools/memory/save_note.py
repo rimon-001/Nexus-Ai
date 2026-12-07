@@ -18,7 +18,7 @@ class SaveNoteTool:
     tool_id = "memory.save_note"
     version = "1.0.0"
     description = "Save a persistent personal note or fact into NEXUS long-term memory."
-    risk_level = RiskLevel.LOW
+    risk_level = RiskLevel.MEDIUM
 
     def _memory_file(self, workspace_root: str) -> Path:
         mem_dir = Path(workspace_root).resolve().parent / "memory"

@@ -9,6 +9,7 @@ class TaskStatus(StrEnum):
     UNDERSTANDING = "understanding"
     PLANNING = "planning"
     VALIDATING = "validating"
+    AWAITING_CLARIFICATION = "awaiting_clarification"
     AWAITING_APPROVAL = "awaiting_approval"
     READY = "ready"
     EXECUTING = "executing"
@@ -53,11 +54,21 @@ class TaskCreate(BaseModel):
     execution_mode: str = "supervised"
 
 
+class TaskApproveRequest(BaseModel):
+    approval_hash: str | None = None
+
+
+class TaskClarifyRequest(BaseModel):
+    answer: str = Field(min_length=1, max_length=4000)
+
+
 class TaskResponse(BaseModel):
     task_id: UUID
     status: TaskStatus
     objective: str | None = None
     created_at: datetime
+    approval_hash: str | None = None
+    clarification_question: str | None = None
 
 
 class TaskStepResponse(BaseModel):
@@ -69,6 +80,8 @@ class TaskStepResponse(BaseModel):
     risk_level: RiskLevel
     verification_status: str | None = None
     error_code: str | None = None
+    arguments: dict | None = None
+    depends_on: list[str] = Field(default_factory=list)
 
 
 class TaskEventResponse(BaseModel):

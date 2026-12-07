@@ -69,20 +69,29 @@ async def test_device_phone_actions(tmp_path):
     call_res = await call_tool.execute({"phone_number": "+880 1700000000"}, ctx)
     assert call_res.success is True
     assert call_res.data["client_action"]["uri"] == "tel:+8801700000000"
+    assert call_res.data["client_action"]["delivery_status"] == "dialer_opened"
+    assert call_res.data["client_action"]["requires_user_send"] is True
 
     sms_tool = SmsTool()
     sms_res = await sms_tool.execute({"phone_number": "01700000000", "message": "Hi NEXUS"}, ctx)
     assert sms_res.success is True
     assert sms_res.data["client_action"]["uri"].startswith("sms:01700000000?body=")
+    assert sms_res.data["client_action"]["delivery_status"] == "composer_opened"
+    assert sms_res.data["client_action"]["requires_user_send"] is True
 
 
 def test_registry_risk_levels_for_policy_engine():
-    for tid in ["filesystem.read_text", "filesystem.list_dir", "memory.save_note", "memory.search_notes", "web.search"]:
+    for tid in ["filesystem.read_text", "filesystem.list_dir", "memory.search_notes", "web.search"]:
         tool = tool_registry.get(tid)
         assert tool is not None, f"Missing tool: {tid}"
         assert tool.risk_level == RiskLevel.LOW
 
-    for tid in ["filesystem.create_text", "filesystem.append_text", "device.open_url", "device.call", "device.sms"]:
+    for tid in ["filesystem.create_text", "filesystem.append_text", "memory.save_note", "device.open_url"]:
         tool = tool_registry.get(tid)
         assert tool is not None, f"Missing tool: {tid}"
         assert tool.risk_level == RiskLevel.MEDIUM
+
+    for tid in ["device.call", "device.sms"]:
+        tool = tool_registry.get(tid)
+        assert tool is not None, f"Missing tool: {tid}"
+        assert tool.risk_level == RiskLevel.HIGH
