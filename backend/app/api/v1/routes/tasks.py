@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.context.builder import ContextBuilder
+from app.context.contact_resolver import ContactAliasResolver
 from app.context.conversation_context import ConversationContextManager
 from app.core.authorization import require_owned_task
 from app.core.policy import (
@@ -74,11 +75,68 @@ async def _run_planning(
     await db.flush()
 
     session_data = await _load_session_data(task.id, db)
+
+    # Resolve contact aliases only when a communication target name is referenced (no explicit phone number)
+    resolved_entities: list[dict] = []
+    contact_res = await ContactAliasResolver(db).resolve_from_instruction(
+        principal=principal,
+        instruction=task.instruction,
+    )
+    if contact_res is not None:
+        if contact_res.status == "unauthorized":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "UNAUTHORIZED", "message": "Contact access requires authentication."},
+            )
+        if contact_res.status in ("ambiguous", "not_found"):
+            transition_task(task, TaskStatus.VALIDATING)
+            transition_task(task, TaskStatus.AWAITING_CLARIFICATION)
+            if contact_res.status == "ambiguous":
+                options = ", ".join(contact_res.candidate_names)
+                question = (
+                    f"Multiple contacts match '{contact_res.query}' ({options}). "
+                    "Please specify the exact recipient name or phone number."
+                )
+            else:
+                question = (
+                    f"No saved contact found for '{contact_res.query}'. "
+                    "Please provide the exact phone number or save the contact first."
+                )
+            task.objective = "Clarify contact recipient"
+            db.add(
+                TaskEvent(
+                    task_id=task.id,
+                    event_type="task.clarification_requested",
+                    actor="contact_resolver",
+                    details_json={
+                        "question": question,
+                        "contact_resolution_status": contact_res.status,
+                        "candidate_count": len(contact_res.candidate_names),
+                    },
+                )
+            )
+            if task.conversation_id:
+                await ConversationContextManager(db).append_message(
+                    principal=principal,
+                    conversation_id=task.conversation_id,
+                    role=MessageRole.ASSISTANT,
+                    content=question,
+                    metadata={"task_id": task.id, "type": "clarification_question"},
+                    commit=False,
+                )
+            await db.commit()
+            await db.refresh(task)
+            return _task_response(task, clarification_question=question)
+
+        if contact_res.status == "resolved":
+            resolved_entities.append(contact_res.to_resolved_entity())
+
     built_context = await ContextBuilder(db).build(
         principal=principal,
         instruction=task.instruction,
         conversation_id=task.conversation_id,
         session_data=session_data,
+        resolved_entities=resolved_entities,
     )
 
     sig = inspect.signature(planner.create_plan)

@@ -13,6 +13,7 @@ from app.db.models import identity as _identity_models  # noqa: F401
 from app.db.models import task as _task_models  # noqa: F401
 from app.db.models import memory as _memory_models  # noqa: F401
 from app.db.models import conversation as _conversation_models  # noqa: F401
+from app.db.models import contact as _contact_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

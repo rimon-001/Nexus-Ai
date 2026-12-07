@@ -32,7 +32,7 @@ def test_alembic_fresh_install_upgrade_head(tmp_path):
         row[0]
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
-    assert {"users", "devices", "agent_tasks", "task_steps", "task_events", "memory_entries", "conversations", "conversation_messages", "alembic_version"} <= tables
+    assert {"users", "devices", "agent_tasks", "task_steps", "task_events", "memory_entries", "conversations", "conversation_messages", "contact_aliases", "alembic_version"} <= tables
 
     users = conn.execute("SELECT id FROM users").fetchall()
     devices = conn.execute("SELECT id, user_id FROM devices").fetchall()
