@@ -78,7 +78,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
     final savedKey = prefs.getString('nexus_api_key');
     setState(() {
       if (savedUrl != null && savedUrl.trim().isNotEmpty) _baseUrl = savedUrl.trim();
-      if (savedKey != null) _apiKey = savedKey.trim();
+      if (savedKey != null && savedKey.trim().isNotEmpty) _apiKey = savedKey.trim();
     });
     await _initVoice();
     await _fetchTasks();
@@ -315,7 +315,6 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
       if (action == 'approve') {
         final outputs = _extractOutputs();
-    final reply = _extractReply();
         for (final o in outputs) {
           final clientAction = o['data']['client_action'];
           if (clientAction is Map && clientAction['uri'] != null) {
@@ -385,6 +384,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
   Widget build(BuildContext context) {
     final status = _selectedTask?['status']?.toString() ?? '';
     final outputs = _extractOutputs();
+    final reply = _extractReply();
 
     return Scaffold(
       appBar: AppBar(

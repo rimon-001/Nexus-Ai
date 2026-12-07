@@ -1,3 +1,5 @@
+import re
+from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,6 +10,25 @@ from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.execution.registry import tool_registry
 from app.schemas.task import StepStatus, TaskStatus
 from app.tools.base import ToolContext
+
+_TEMPLATE_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*\}\}")
+
+
+def _resolve_templates(value: Any, context_map: dict[str, dict[str, Any]]) -> Any:
+    if isinstance(value, str):
+        def _replace(match: re.Match) -> str:
+            step_key, field = match.group(1), match.group(2)
+            step_data = context_map.get(step_key)
+            if isinstance(step_data, dict) and field in step_data:
+                return str(step_data[field])
+            return match.group(0)
+
+        return _TEMPLATE_RE.sub(_replace, value)
+    if isinstance(value, dict):
+        return {k: _resolve_templates(v, context_map) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve_templates(v, context_map) for v in value]
+    return value
 
 
 async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
@@ -23,6 +44,7 @@ async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
     succeeded = 0
     failed = 0
     step_outputs = []
+    step_data_map: dict[str, dict[str, Any]] = {}
 
     for step in steps:
         tool = tool_registry.get(step.tool_id)
@@ -42,14 +64,17 @@ async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
             workspace_root=settings.workspace_root,
         )
 
-        exec_result = await tool.execute(step.arguments_json, ctx)
-        verified = await tool.verify(step.arguments_json, exec_result, ctx) if exec_result.success else False
+        resolved_args = _resolve_templates(step.arguments_json, step_data_map)
+        exec_result = await tool.execute(resolved_args, ctx)
+        verified = await tool.verify(resolved_args, exec_result, ctx) if exec_result.success else False
 
         step.completed_at = utc_now()
         if exec_result.success and verified:
             step.status = StepStatus.SUCCEEDED.value
             step.verification_status = "verified"
             succeeded += 1
+            step_data_map[step.step_key] = exec_result.data
+            step_data_map["prev"] = exec_result.data
         else:
             step.status = StepStatus.FAILED.value
             step.verification_status = "failed"
@@ -58,6 +83,7 @@ async def execute_approved_task(task: AgentTask, db: AsyncSession) -> AgentTask:
 
         step_outputs.append(
             {
+                "step_key": step.step_key,
                 "tool_id": step.tool_id,
                 "status": step.status,
                 "output": exec_result.data,

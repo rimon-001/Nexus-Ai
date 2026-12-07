@@ -2,6 +2,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    nexus_api_key: str = ""
     app_name: str = "NEXUS AI"
     app_env: str = "development"
     database_url: str = "sqlite+aiosqlite:///./nexus_dev.db"

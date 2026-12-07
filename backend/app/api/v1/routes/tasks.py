@@ -1,6 +1,6 @@
 from uuid import UUID
-from fastapi import APIRouter, Depends
-from app.core.security import verify_api_key, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from app.core.security import verify_api_key
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
