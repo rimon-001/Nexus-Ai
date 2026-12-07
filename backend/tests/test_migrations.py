@@ -99,3 +99,29 @@ def test_alembic_upgrades_existing_v02_data_preserves_rows_and_rolls_back(tmp_pa
 
     # Re-upgrade to head cleanly
     _run_alembic(["upgrade", "head"], db_path)
+
+
+def test_repeated_upgrade_and_backup_restore(tmp_path):
+    db_path = tmp_path / "restore_src.db"
+    backup_path = tmp_path / "restore_copy.db"
+
+    _run_alembic(["upgrade", "head"], db_path)
+    # Re-running upgrade head must be idempotent
+    _run_alembic(["upgrade", "head"], db_path)
+
+    src_conn = sqlite3.connect(db_path)
+    src_conn.execute(
+        "INSERT INTO contact_aliases (id, owner_user_id, alias, alias_normalized, display_name, phone_number, created_at, updated_at) "
+        "VALUES ('c-restore-1', :uid, 'Panda', 'panda', 'Nowshin', '+8801711111111', '2026-12-08T00:00:00+00:00', '2026-12-08T00:00:00+00:00')",
+        {"uid": DEFAULT_LOCAL_USER_ID},
+    )
+    src_conn.commit()
+    src_conn.backup(sqlite3.connect(backup_path))
+    src_conn.close()
+
+    restored_conn = sqlite3.connect(backup_path)
+    restored_conn.execute("PRAGMA foreign_keys = ON")
+    assert restored_conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert restored_conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert restored_conn.execute("SELECT display_name FROM contact_aliases WHERE id = 'c-restore-1'").fetchone() == ("Nowshin",)
+    restored_conn.close()
