@@ -5,14 +5,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.db.base import Base
-from app.db.session import engine
+from app.db.models import identity as _identity_models  # noqa: F401
 from app.db.models import task as _task_models  # noqa: F401
+from app.db.models.identity import ensure_default_principal
+from app.db.session import AsyncSessionLocal, engine
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    async with AsyncSessionLocal() as session:
+        await ensure_default_principal(session)
+        await session.commit()
     yield
 
 

@@ -10,6 +10,7 @@ from app.agent.planner import plan_validator, planner
 from app.core.config import settings
 from app.core.policy import compute_approval_hash, get_authoritative_risk
 from app.db.base import Base
+from app.db.models.identity import DEFAULT_LOCAL_USER_ID, ensure_default_principal
 from app.db.models.task import AgentTask, TaskStep
 from app.db.session import get_db
 import app.execution.engine as execution_engine
@@ -42,6 +43,9 @@ def test_env(tmp_path, monkeypatch):
     async def _init():
         async with test_engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+        async with session_local() as session:
+            await ensure_default_principal(session)
+            await session.commit()
 
     asyncio.run(_init())
 
@@ -100,7 +104,7 @@ def test_failed_prerequisite_blocks_dependent_step_and_never_writes_raw_template
 
     async def _run():
         async with test_env["session_local"]() as db:
-            task = AgentTask(instruction="Search and save", objective="Search and save", status=TaskStatus.AWAITING_APPROVAL.value)
+            task = AgentTask(user_id=DEFAULT_LOCAL_USER_ID, instruction="Search and save", objective="Search and save", status=TaskStatus.AWAITING_APPROVAL.value)
             db.add(task)
             await db.flush()
             db.add(
@@ -149,7 +153,7 @@ def test_independent_step_still_runs_when_unrelated_step_fails(test_env, monkeyp
 
     async def _run():
         async with test_env["session_local"]() as db:
-            task = AgentTask(instruction="Two independent tasks", objective="Independent", status=TaskStatus.AWAITING_APPROVAL.value)
+            task = AgentTask(user_id=DEFAULT_LOCAL_USER_ID, instruction="Two independent tasks", objective="Independent", status=TaskStatus.AWAITING_APPROVAL.value)
             db.add(task)
             await db.flush()
             db.add(
@@ -188,7 +192,7 @@ def test_independent_step_still_runs_when_unrelated_step_fails(test_env, monkeyp
 def test_unresolved_template_field_fails_before_tool_write(test_env):
     async def _run():
         async with test_env["session_local"]() as db:
-            task = AgentTask(instruction="List and write bad field", objective="Bad template", status=TaskStatus.AWAITING_APPROVAL.value)
+            task = AgentTask(user_id=DEFAULT_LOCAL_USER_ID, instruction="List and write bad field", objective="Bad template", status=TaskStatus.AWAITING_APPROVAL.value)
             db.add(task)
             await db.flush()
             db.add(
@@ -237,7 +241,7 @@ def test_step_timeout_handled_cleanly(test_env, monkeypatch):
 
     async def _run():
         async with test_env["session_local"]() as db:
-            task = AgentTask(instruction="Slow search", objective="Timeout test", status=TaskStatus.AWAITING_APPROVAL.value)
+            task = AgentTask(user_id=DEFAULT_LOCAL_USER_ID, instruction="Slow search", objective="Timeout test", status=TaskStatus.AWAITING_APPROVAL.value)
             db.add(task)
             await db.flush()
             db.add(

@@ -3,13 +3,14 @@ from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.authorization import require_owned_task
 from app.core.policy import (
     build_confirmation_summary,
     compute_approval_hash,
     get_authoritative_risk,
     requires_user_approval,
 )
-from app.core.security import verify_api_key
+from app.core.security import AuthenticatedPrincipal, get_current_principal
 from app.core.state_machine import transition_task
 from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.db.session import get_db
@@ -25,7 +26,7 @@ from app.schemas.task import (
     TaskStepResponse,
 )
 
-router = APIRouter(prefix="/tasks", tags=["tasks"], dependencies=[Depends(verify_api_key)])
+router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
 async def _run_planning(task: AgentTask, db: AsyncSession) -> TaskResponse:
@@ -133,8 +134,14 @@ async def _run_planning(task: AgentTask, db: AsyncSession) -> TaskResponse:
 
 
 @router.post("", response_model=TaskResponse, status_code=status.HTTP_202_ACCEPTED)
-async def create_task(payload: TaskCreate, db: AsyncSession = Depends(get_db)):
+async def create_task(
+    payload: TaskCreate,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
     task = AgentTask(
+        user_id=principal.user_id,
+        device_id=principal.device_id,
         instruction=payload.instruction,
         status=TaskStatus.RECEIVED.value,
     )
@@ -164,8 +171,16 @@ async def create_task(payload: TaskCreate, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("", response_model=list[TaskResponse])
-async def list_tasks(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(AgentTask).order_by(AgentTask.created_at.desc()).limit(20))
+async def list_tasks(
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
+    result = await db.execute(
+        select(AgentTask)
+        .where(AgentTask.user_id == principal.user_id)
+        .order_by(AgentTask.created_at.desc())
+        .limit(20)
+    )
     tasks = result.scalars().all()
     return [
         TaskResponse(
@@ -179,13 +194,12 @@ async def list_tasks(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{task_id}", response_model=TaskResponse)
-async def get_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+async def get_task(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
+    task = await require_owned_task(db, task_id, principal)
     return TaskResponse(
         task_id=UUID(task.id),
         status=TaskStatus(task.status),
@@ -195,13 +209,12 @@ async def get_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{task_id}/steps", response_model=list[TaskStepResponse])
-async def get_task_steps(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+async def get_task_steps(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
+    await require_owned_task(db, task_id, principal)
     result = await db.execute(select(TaskStep).where(TaskStep.task_id == str(task_id)))
     steps = result.scalars().all()
     return [
@@ -222,13 +235,12 @@ async def get_task_steps(task_id: UUID, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{task_id}/events", response_model=list[TaskEventResponse])
-async def get_task_events(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+async def get_task_events(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
+    await require_owned_task(db, task_id, principal)
     result = await db.execute(
         select(TaskEvent).where(TaskEvent.task_id == str(task_id)).order_by(TaskEvent.created_at.asc())
     )
@@ -246,13 +258,12 @@ async def get_task_events(task_id: UUID, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{task_id}/cancel", response_model=TaskResponse)
-async def cancel_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+async def cancel_task(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
+    task = await require_owned_task(db, task_id, principal)
 
     previous_status = task.status
     transition_task(task, TaskStatus.CANCELLED)
@@ -277,13 +288,12 @@ async def cancel_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{task_id}/plan", response_model=TaskResponse)
-async def plan_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+async def plan_task(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
+    task = await require_owned_task(db, task_id, principal)
     return await _run_planning(task, db)
 
 
@@ -292,13 +302,9 @@ async def clarify_task(
     task_id: UUID,
     payload: TaskClarifyRequest,
     db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ):
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+    task = await require_owned_task(db, task_id, principal)
 
     if TaskStatus(task.status) != TaskStatus.AWAITING_CLARIFICATION:
         raise HTTPException(
@@ -328,15 +334,11 @@ async def approve_task(
     task_id: UUID,
     payload: TaskApproveRequest | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ):
     from app.execution.engine import execute_approved_task
 
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+    task = await require_owned_task(db, task_id, principal)
 
     if TaskStatus(task.status) != TaskStatus.AWAITING_APPROVAL:
         raise HTTPException(
@@ -402,13 +404,12 @@ async def approve_task(
 
 
 @router.post("/{task_id}/reject", response_model=TaskResponse)
-async def reject_task(task_id: UUID, db: AsyncSession = Depends(get_db)):
-    task = await db.get(AgentTask, str(task_id))
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "TASK_NOT_FOUND", "message": "Task not found."},
-        )
+async def reject_task(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+):
+    task = await require_owned_task(db, task_id, principal)
 
     if TaskStatus(task.status) != TaskStatus.AWAITING_APPROVAL:
         raise HTTPException(

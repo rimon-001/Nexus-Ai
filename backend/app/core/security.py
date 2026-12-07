@@ -1,15 +1,30 @@
 import secrets
+from dataclasses import dataclass
 from fastapi import HTTPException, Security, status
 from fastapi.security import APIKeyHeader
 
 from app.core.config import settings
+from app.db.models.identity import DEFAULT_LOCAL_DEVICE_ID, DEFAULT_LOCAL_USER_ID
 
 api_key_header = APIKeyHeader(name="X-NEXUS-KEY", auto_error=False)
 
 
-async def verify_api_key(api_key: str | None = Security(api_key_header)) -> None:
+@dataclass(frozen=True)
+class AuthenticatedPrincipal:
+    user_id: str
+    device_id: str | None = None
+    auth_method: str = "api_key"
+
+
+async def get_current_principal(
+    api_key: str | None = Security(api_key_header),
+) -> AuthenticatedPrincipal:
     if settings.is_test_auth_bypass_enabled:
-        return
+        return AuthenticatedPrincipal(
+            user_id=DEFAULT_LOCAL_USER_ID,
+            device_id=DEFAULT_LOCAL_DEVICE_ID,
+            auth_method="test_bypass",
+        )
 
     expected = settings.nexus_api_key.strip()
     if not expected:
@@ -31,3 +46,15 @@ async def verify_api_key(api_key: str | None = Security(api_key_header)) -> None
                 "message": "Invalid or missing authentication credentials.",
             },
         )
+
+    return AuthenticatedPrincipal(
+        user_id=DEFAULT_LOCAL_USER_ID,
+        device_id=DEFAULT_LOCAL_DEVICE_ID,
+        auth_method="api_key",
+    )
+
+
+async def verify_api_key(
+    api_key: str | None = Security(api_key_header),
+) -> AuthenticatedPrincipal:
+    return await get_current_principal(api_key)

@@ -8,6 +8,7 @@ from sqlalchemy.pool import NullPool
 from app.agent.planner import plan_validator
 from app.core.config import settings
 from app.db.base import Base
+from app.db.models.identity import ensure_default_principal
 from app.db.session import get_db
 from app.execution.registry import tool_registry
 from app.main import app
@@ -33,6 +34,9 @@ def authed_client(tmp_path, monkeypatch):
     async def _init_db():
         async with test_engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+        async with test_session_local() as session:
+            await ensure_default_principal(session)
+            await session.commit()
 
     asyncio.run(_init_db())
 
