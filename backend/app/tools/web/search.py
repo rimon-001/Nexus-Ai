@@ -1,10 +1,10 @@
 from typing import Any
 from urllib.parse import quote
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.task import RiskLevel
-from app.tools.base import ToolContext, ToolResult
+from app.tools.base import SideEffectClass, ToolContext, ToolResult
 
 HEADERS = {
     "User-Agent": "NEXUS-AI/0.2 (https://github.com/rimon-001/nexus-ai; personal-assistant)",
@@ -13,7 +13,15 @@ HEADERS = {
 
 
 class WebSearchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=200)
+
+
+class WebSearchOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str
+    content: str
+    source: str | None = None
 
 
 class WebSearchTool:
@@ -21,6 +29,13 @@ class WebSearchTool:
     version = "1.1.0"
     description = "Search the web for quick facts, definitions, and summaries."
     risk_level = RiskLevel.LOW
+    input_model = WebSearchArgs
+    output_model = WebSearchOutput
+    required_permissions = ("web.search",)
+    timeout_seconds = 15.0
+    side_effect_class = SideEffectClass.READ_ONLY
+    idempotent = True
+    max_output_bytes = 65_536
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         WebSearchArgs.model_validate(arguments)
@@ -32,7 +47,6 @@ class WebSearchTool:
         errors: list[str] = []
 
         async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, headers=HEADERS) as client:
-            # 1. Try DuckDuckGo Instant Answer API
             try:
                 ddg = await client.get(
                     "https://api.duckduckgo.com/",
@@ -51,7 +65,6 @@ class WebSearchTool:
             except Exception as exc:
                 errors.append(f"ddg:{type(exc).__name__}")
 
-            # 2. Fallback to Wikipedia Search + REST Summary
             if not abstract:
                 try:
                     wiki = await client.get(

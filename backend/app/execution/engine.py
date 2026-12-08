@@ -15,7 +15,13 @@ from app.db.models.conversation import MessageRole
 from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.execution.registry import tool_registry
 from app.schemas.task import StepStatus, TaskStatus
-from app.tools.base import ToolContext, ToolResult
+from app.tools.base import (
+    ToolContext,
+    ToolInputValidationError,
+    ToolOutputValidationError,
+    ToolResult,
+    UnknownToolError,
+)
 
 _TEMPLATE_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*\}\}")
 
@@ -181,8 +187,9 @@ async def execute_approved_task(
                 )
                 continue
 
-            tool = tool_registry.get(step.tool_id)
-            if not tool:
+            try:
+                tool = tool_registry.require(step.tool_id)
+            except UnknownToolError:
                 step.status = StepStatus.FAILED.value
                 step.verification_status = "failed"
                 step.error_code = "UNKNOWN_TOOL"
@@ -226,6 +233,31 @@ async def execute_approved_task(
                 )
                 continue
 
+            try:
+                tool_registry.validate_input(step.tool_id, resolved_args, allow_templates=False)
+            except ToolInputValidationError:
+                step.status = StepStatus.FAILED.value
+                step.verification_status = "failed"
+                step.error_code = "INVALID_TOOL_ARGUMENTS"
+                step.completed_at = utc_now()
+                step_status_map[step.step_key] = StepStatus.FAILED
+                step_data_map.pop("prev", None)
+                failed += 1
+                db.add(
+                    TaskEvent(
+                        task_id=task.id,
+                        event_type="step.failed",
+                        actor="execution_engine",
+                        details_json={
+                            "step_key": step.step_key,
+                            "tool_id": step.tool_id,
+                            "status": step.status,
+                            "error_code": step.error_code,
+                        },
+                    )
+                )
+                continue
+
             step.status = StepStatus.RUNNING.value
             step.started_at = utc_now()
             await db.flush()
@@ -238,15 +270,28 @@ async def execute_approved_task(
                 db=db,
             )
 
+            effective_timeout = min(
+                float(step_timeout_seconds),
+                float(getattr(tool, "timeout_seconds", step_timeout_seconds)),
+            )
             try:
                 exec_result = await asyncio.wait_for(
                     tool.execute(resolved_args, ctx),
-                    timeout=step_timeout_seconds,
+                    timeout=effective_timeout,
                 )
+                if exec_result.success:
+                    try:
+                        tool_registry.validate_output(step.tool_id, exec_result.data)
+                    except ToolOutputValidationError:
+                        exec_result = ToolResult(
+                            success=False,
+                            data={},
+                            error_code="INVALID_TOOL_OUTPUT",
+                        )
                 verified = (
                     await asyncio.wait_for(
                         tool.verify(resolved_args, exec_result, ctx),
-                        timeout=step_timeout_seconds,
+                        timeout=effective_timeout,
                     )
                     if exec_result.success
                     else False

@@ -1,11 +1,25 @@
-from typing import Any
-from pydantic import BaseModel, Field
+from typing import Any, Literal
+from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.task import RiskLevel
-from app.tools.base import ToolContext, ToolResult, resolve_sandbox_path
+from app.tools.base import SideEffectClass, ToolContext, ToolResult, resolve_sandbox_path
 
 
 class ListDirArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     path: str = Field(default=".", max_length=255)
+
+
+class DirEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    type: Literal["dir", "file"]
+    size_bytes: int | None = None
+
+
+class ListDirOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    entries: list[DirEntry]
 
 
 class ListDirTool:
@@ -13,6 +27,13 @@ class ListDirTool:
     version = "1.0.0"
     description = "List files and folders inside a directory in the approved workspace sandbox."
     risk_level = RiskLevel.LOW
+    input_model = ListDirArgs
+    output_model = ListDirOutput
+    required_permissions = ("filesystem.read",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.READ_ONLY
+    idempotent = True
+    max_output_bytes = 65_536
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         ListDirArgs.model_validate(arguments)

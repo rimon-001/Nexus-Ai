@@ -1,11 +1,19 @@
 from typing import Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.task import RiskLevel
-from app.tools.base import ToolContext, ToolResult, resolve_sandbox_path
+from app.tools.base import SideEffectClass, ToolContext, ToolResult, resolve_sandbox_path
 
 
 class ReadTextArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=255)
+
+
+class ReadTextOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    content: str
+    size_bytes: int
 
 
 class ReadTextTool:
@@ -13,6 +21,13 @@ class ReadTextTool:
     version = "1.0.0"
     description = "Read a UTF-8 text file inside the approved workspace sandbox."
     risk_level = RiskLevel.LOW
+    input_model = ReadTextArgs
+    output_model = ReadTextOutput
+    required_permissions = ("filesystem.read",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.READ_ONLY
+    idempotent = True
+    max_output_bytes = 131_072
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         ReadTextArgs.model_validate(arguments)

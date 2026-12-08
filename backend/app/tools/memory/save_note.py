@@ -1,15 +1,16 @@
 from typing import Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.context.memory_retrieval import MemoryService
 from app.core.security import AuthenticatedPrincipal
 from app.db.models.memory import MemoryCategory, MemorySensitivity
 from app.db.session import AsyncSessionLocal
 from app.schemas.task import RiskLevel
-from app.tools.base import ToolContext, ToolResult
+from app.tools.base import SideEffectClass, ToolContext, ToolResult
 
 
 class SaveNoteArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     title: str = Field(min_length=1, max_length=160)
     content: str = Field(min_length=1, max_length=10_000)
     tags: list[str] = Field(default_factory=list)
@@ -18,11 +19,35 @@ class SaveNoteArgs(BaseModel):
     ttl_days: int | None = Field(default=None, ge=1, le=3650)
 
 
+class SavedMemoryMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    title: str
+    category: str
+    sensitivity: str
+    tags: list[str]
+    saved_at: str
+    expires_at: str | None = None
+
+
+class SaveNoteOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    saved: SavedMemoryMeta
+    content: str
+
+
 class SaveNoteTool:
     tool_id = "memory.save_note"
     version = "2.0.0"
     description = "Save a user-scoped persistent note or fact into NEXUS long-term memory."
     risk_level = RiskLevel.MEDIUM
+    input_model = SaveNoteArgs
+    output_model = SaveNoteOutput
+    required_permissions = ("memory.write",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.LOCAL_MUTATION
+    idempotent = False
+    max_output_bytes = 32_768
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         SaveNoteArgs.model_validate(arguments)

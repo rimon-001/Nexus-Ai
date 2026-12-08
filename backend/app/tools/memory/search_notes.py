@@ -1,16 +1,34 @@
 from typing import Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.context.memory_retrieval import MemoryRetrievalService
 from app.core.security import AuthenticatedPrincipal
 from app.db.session import AsyncSessionLocal
 from app.schemas.task import RiskLevel
-from app.tools.base import ToolContext, ToolResult
+from app.tools.base import SideEffectClass, ToolContext, ToolResult
 
 
 class SearchNotesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     query: str = Field(default="", max_length=200)
     limit: int = Field(default=5, ge=1, le=10)
+
+
+class MemoryMatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    title: str
+    content: str
+    category: str
+    tags: list[str]
+    source: str
+    score: float
+
+
+class SearchNotesOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    matches: list[MemoryMatchItem]
+    content: str
 
 
 class SearchNotesTool:
@@ -18,6 +36,13 @@ class SearchNotesTool:
     version = "2.0.0"
     description = "Search the authenticated user's saved notes and memories by keyword (bounded)."
     risk_level = RiskLevel.LOW
+    input_model = SearchNotesArgs
+    output_model = SearchNotesOutput
+    required_permissions = ("memory.read",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.READ_ONLY
+    idempotent = True
+    max_output_bytes = 65_536
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         SearchNotesArgs.model_validate(arguments)

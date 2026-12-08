@@ -1,12 +1,19 @@
 from typing import Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.task import RiskLevel
-from app.tools.base import ToolContext, ToolResult, resolve_sandbox_path
+from app.tools.base import SideEffectClass, ToolContext, ToolResult, resolve_sandbox_path
 
 
 class CreateTextArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=255)
     content: str = Field(max_length=100_000)
+
+
+class CreateTextOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    size_bytes: int
 
 
 class CreateTextTool:
@@ -14,6 +21,13 @@ class CreateTextTool:
     version = "1.0.0"
     description = "Create a new UTF-8 text file inside the approved workspace sandbox without overwriting."
     risk_level = RiskLevel.MEDIUM
+    input_model = CreateTextArgs
+    output_model = CreateTextOutput
+    required_permissions = ("filesystem.write",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.LOCAL_MUTATION
+    idempotent = False
+    max_output_bytes = 16_384
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         CreateTextArgs.model_validate(arguments)

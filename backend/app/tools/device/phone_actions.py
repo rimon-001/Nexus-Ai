@@ -1,29 +1,82 @@
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.task import RiskLevel
-from app.tools.base import ToolContext, ToolResult
+from app.tools.base import SideEffectClass, ToolContext, ToolResult
 
 
 class OpenUrlArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     url: str = Field(min_length=4, max_length=500)
 
 
+class OpenUrlClientAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["open_url"]
+    uri: str
+
+
+class OpenUrlOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    client_action: OpenUrlClientAction
+    content: str
+
+
 class CallArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     phone_number: str = Field(min_length=3, max_length=30)
+
+
+class CallClientAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["call"]
+    uri: str
+    recipient: str
+    requires_user_send: bool
+    delivery_status: Literal["dialer_opened"]
+
+
+class CallOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    client_action: CallClientAction
+    content: str
 
 
 class SmsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     phone_number: str = Field(min_length=3, max_length=30)
     message: str = Field(default="", max_length=500)
+
+
+class SmsClientAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["sms"]
+    uri: str
+    recipient: str
+    message_preview: str
+    requires_user_send: bool
+    delivery_status: Literal["composer_opened"]
+
+
+class SmsOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    client_action: SmsClientAction
+    content: str
 
 
 class OpenUrlTool:
     tool_id = "device.open_url"
     version = "1.0.0"
-    description = "Open a website URL in the user'\''s mobile browser."
+    description = "Open a website URL in the user's mobile browser."
     risk_level = RiskLevel.MEDIUM
+    input_model = OpenUrlArgs
+    output_model = OpenUrlOutput
+    required_permissions = ("device.open_url",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.CLIENT_HANDOFF
+    idempotent = True
+    max_output_bytes = 16_384
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         args = OpenUrlArgs.model_validate(arguments)
@@ -49,6 +102,13 @@ class CallTool:
     version = "1.1.0"
     description = "Open the phone dialer with a specific phone number (requires user to place call)."
     risk_level = RiskLevel.HIGH
+    input_model = CallArgs
+    output_model = CallOutput
+    required_permissions = ("device.call",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.CLIENT_HANDOFF
+    idempotent = False
+    max_output_bytes = 16_384
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         CallArgs.model_validate(arguments)
@@ -79,6 +139,13 @@ class SmsTool:
     version = "1.1.0"
     description = "Open the SMS composer with a pre-filled recipient and message (requires user to send)."
     risk_level = RiskLevel.HIGH
+    input_model = SmsArgs
+    output_model = SmsOutput
+    required_permissions = ("device.sms",)
+    timeout_seconds = 10.0
+    side_effect_class = SideEffectClass.CLIENT_HANDOFF
+    idempotent = False
+    max_output_bytes = 16_384
 
     def validate_arguments(self, arguments: dict[str, Any]) -> None:
         SmsArgs.model_validate(arguments)
