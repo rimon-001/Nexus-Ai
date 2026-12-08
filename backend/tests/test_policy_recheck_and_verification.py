@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
-from app.core.policy import compute_approval_hash
+from app.core.policy import compute_task_approval_hash
 from app.db.base import Base
 from app.db.models.identity import Device, User
 from app.db.models.task import AgentTask, TaskEvent, TaskStep
@@ -62,7 +62,7 @@ def test_pre_execution_policy_recheck_blocks_tampered_arguments(tmp_path, monkey
             db.add(step)
             await db.flush()
 
-            original_hash = compute_approval_hash([step])
+            original_hash = compute_task_approval_hash(task, [step])
             db.add(
                 TaskEvent(
                     task_id=task.id,
@@ -136,7 +136,7 @@ def test_pre_execution_policy_recheck_blocks_unapproved_high_risk_task(tmp_path,
             db.add(step)
             await db.flush()
 
-            h = compute_approval_hash([step])
+            h = compute_task_approval_hash(task, [step])
             db.add(
                 TaskEvent(
                     task_id=task.id,
@@ -186,7 +186,7 @@ def test_verification_status_distinguishes_submitted_and_verified_completed(tmp_
             )
             db.add(s1)
             await db.flush()
-            h1 = compute_approval_hash([s1])
+            h1 = compute_task_approval_hash(t1, [s1])
             db.add_all([
                 TaskEvent(task_id=t1.id, event_type="task.planned", actor="planner", details_json={"approval_hash": h1, "auto_approved": False}),
                 TaskEvent(task_id=t1.id, event_type="task.approved", actor="user", details_json={"approval_hash": h1}),
@@ -220,7 +220,7 @@ def test_verification_status_distinguishes_submitted_and_verified_completed(tmp_
             )
             db.add(s2)
             await db.flush()
-            h2 = compute_approval_hash([s2])
+            h2 = compute_task_approval_hash(t2, [s2])
             db.add_all([
                 TaskEvent(task_id=t2.id, event_type="task.planned", actor="planner", details_json={"approval_hash": h2, "auto_approved": False}),
                 TaskEvent(task_id=t2.id, event_type="task.approved", actor="user", details_json={"approval_hash": h2}),

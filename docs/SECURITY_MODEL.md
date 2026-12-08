@@ -30,3 +30,7 @@ Because `users`, `devices`, and all `owner_user_id` / `user_id` foreign keys are
 1. Replace the static `X-NEXUS-KEY` lookup in `get_current_principal()` with per-device bearer tokens or signed JWTs tied to `devices.id` and `users.id`.
 2. Add device registration, token rotation, and revocation checks against `devices.is_active`.
 3. Existing route handlers and ownership queries require zero structural rewrites.
+
+
+## Known Limitations (v0.5 – v0.6)
+- **Single Static API Key (`SEC-05`):** Authentication currently validates a single configured `X-NEXUS-KEY` using constant-time comparison (`secrets.compare_digest`) and maps all authenticated callers to `DEFAULT_LOCAL_USER_ID`. While all resource routes enforce owner-scoped authorization (`user_id == principal.user_id`), this model is intended strictly for trusted single-user local deployments. Per-user and per-device cryptographic tokens are scheduled for **v0.9.0**.

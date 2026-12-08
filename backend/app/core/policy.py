@@ -62,7 +62,15 @@ def requires_user_approval(steps: Iterable[Any], registry: Any) -> bool:
     return False
 
 
-def compute_approval_hash(steps: Iterable[Any]) -> str:
+def compute_approval_hash(
+    steps: Iterable[Any],
+    *,
+    task_id: str | None = None,
+    user_id: str | None = None,
+    device_id: str | None = None,
+    execution_mode: str | None = None,
+    plan_version: int | None = None,
+) -> str:
     canonical_steps = []
     for step in steps:
         fields = _extract_step_fields(step)
@@ -75,8 +83,40 @@ def compute_approval_hash(steps: Iterable[Any]) -> str:
             }
         )
     canonical_steps.sort(key=lambda item: str(item["step_key"]))
-    encoded = json.dumps(canonical_steps, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    has_context = any(
+        v is not None for v in (task_id, user_id, device_id, execution_mode, plan_version)
+    )
+    if has_context:
+        payload: Any = {
+            "context": {
+                "task_id": str(task_id) if task_id is not None else None,
+                "user_id": str(user_id) if user_id is not None else None,
+                "device_id": str(device_id) if device_id is not None else None,
+                "execution_mode": execution_mode or "supervised",
+                "plan_version": int(plan_version) if plan_version is not None else 1,
+            },
+            "steps": canonical_steps,
+        }
+    else:
+        payload = canonical_steps
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_task_approval_hash(
+    task: Any,
+    steps: Iterable[Any],
+    *,
+    execution_mode: str | None = None,
+) -> str:
+    return compute_approval_hash(
+        steps,
+        task_id=str(getattr(task, "id", "")),
+        user_id=getattr(task, "user_id", None),
+        device_id=getattr(task, "device_id", None),
+        execution_mode=execution_mode or "supervised",
+        plan_version=getattr(task, "plan_version", 1) or 1,
+    )
 
 
 def build_confirmation_summary(steps: Iterable[Any], registry: Any) -> list[dict[str, Any]]:

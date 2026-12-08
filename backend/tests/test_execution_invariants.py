@@ -22,6 +22,35 @@ from app.schemas.task import RiskLevel, StepStatus, TaskStatus
 from app.tools.base import ToolContext, ToolResult
 
 
+
+from sqlalchemy import select as _v051_select
+from app.core.policy import compute_task_approval_hash as _v051_compute_hash
+from app.db.models.task import TaskEvent as _v051_TaskEvent, TaskStep as _v051_TaskStep
+
+
+async def _seed_valid_policy_events(db, task):
+    steps = list(
+        (await db.execute(_v051_select(_v051_TaskStep).where(_v051_TaskStep.task_id == task.id))).scalars().all()
+    )
+    h = _v051_compute_hash(task, steps)
+    db.add(
+        _v051_TaskEvent(
+            task_id=task.id,
+            event_type="task.planned",
+            actor="planner",
+            details_json={"approval_hash": h, "auto_approved": False},
+        )
+    )
+    db.add(
+        _v051_TaskEvent(
+            task_id=task.id,
+            event_type="task.approved",
+            actor="user",
+            details_json={"approval_hash": h},
+        )
+    )
+    await db.flush()
+
 @pytest.fixture()
 def test_env(tmp_path, monkeypatch):
     test_key = "test-pr2-key"
@@ -133,6 +162,7 @@ def test_failed_prerequisite_blocks_dependent_step_and_never_writes_raw_template
             )
             await db.commit()
 
+            await _seed_valid_policy_events(db, task)
             finished = await execute_approved_task(task, db)
             steps = (await db.execute(select(TaskStep).where(TaskStep.task_id == task.id))).scalars().all()
             return finished.status, {s.step_key: (s.status, s.error_code) for s in steps}
@@ -182,6 +212,7 @@ def test_independent_step_still_runs_when_unrelated_step_fails(test_env, monkeyp
             )
             await db.commit()
 
+            await _seed_valid_policy_events(db, task)
             finished = await execute_approved_task(task, db)
             return finished.status
 
@@ -221,6 +252,7 @@ def test_unresolved_template_field_fails_before_tool_write(test_env):
             )
             await db.commit()
 
+            await _seed_valid_policy_events(db, task)
             finished = await execute_approved_task(task, db)
             steps = (await db.execute(select(TaskStep).where(TaskStep.task_id == task.id))).scalars().all()
             return finished.status, {s.step_key: (s.status, s.error_code) for s in steps}
@@ -257,6 +289,7 @@ def test_step_timeout_handled_cleanly(test_env, monkeypatch):
                 )
             )
             await db.commit()
+            await _seed_valid_policy_events(db, task)
             finished = await execute_approved_task(task, db, step_timeout_seconds=0.05)
             step = (await db.execute(select(TaskStep).where(TaskStep.task_id == task.id))).scalar_one()
             return finished.status, step.error_code

@@ -17,7 +17,7 @@ from app.context.contact_resolver import ContactAliasResolver
 from app.context.conversation_context import ConversationContextManager
 from app.core.policy import (
     build_confirmation_summary,
-    compute_approval_hash,
+    compute_task_approval_hash,
     get_authoritative_risk,
     requires_user_approval,
 )
@@ -158,6 +158,28 @@ class AssistantOrchestrator:
 
         # Resolve contact aliases only when a communication target name is referenced (no explicit phone number)
         resolved_entities: list[dict] = []
+        safety_intent = classify_intent(task.instruction, language_hint=active_language)
+        if safety_intent.intent_group == IntentGroup.UNSUPPORTED_OR_UNSAFE:
+            transition_task(task, TaskStatus.VALIDATING)
+            transition_task(task, TaskStatus.FAILED)
+            task.completed_at = utc_now()
+            db.add(
+                TaskEvent(
+                    task_id=task.id,
+                    event_type="task.rejected_unsafe",
+                    actor="policy_engine",
+                    details_json={"reason": safety_intent.uncertainty_reason or "unsupported_or_unsafe_operation"},
+                )
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "UNSAFE_REQUEST",
+                    "message": "Arbitrary shell commands or unsafe operations are not permitted.",
+                },
+            )
+
         contact_res = await ContactAliasResolver(db).resolve_from_instruction(
             principal=principal,
             instruction=task.instruction,
@@ -313,7 +335,8 @@ class AssistantOrchestrator:
             db.add(row)
             step_rows.append(row)
 
-        approval_hash = compute_approval_hash(step_rows)
+        execution_mode = str(session_data.get("execution_mode") or "supervised")
+        approval_hash = compute_task_approval_hash(task, step_rows, execution_mode=execution_mode)
         confirmation_summary = build_confirmation_summary(step_rows, tool_registry)
 
         db.add(
@@ -470,7 +493,21 @@ class AssistantOrchestrator:
 
         intent = classify_intent(payload.message, language_hint=payload.language)
 
-        # 0. Resume pending clarification in this conversation instead of spawning a duplicate task
+        # 0a. Fail-closed refusal for unsafe/unsupported requests before clarification resume
+        if intent.intent_group == IntentGroup.UNSUPPORTED_OR_UNSAFE:
+            reply = (
+                "আমি নিরাপদ অনুমোদিত টুল ছাড়া সিস্টেম বা ঝুঁকিপূর্ণ কমান্ড চালাতে পারি না।"
+                if intent.detected_language == "bn"
+                else "I cannot execute arbitrary shell commands or unsafe operations outside approved NEXUS tools."
+            )
+            return AssistantTurnResponse(
+                mode=AssistantTurnMode.REFUSAL,
+                reply=reply,
+                intent=intent,
+                conversation_id=payload.conversation_id,
+            )
+
+        # 0b. Resume pending clarification in this conversation instead of spawning a duplicate task
         if conv_id is not None:
             pending_res = await db.execute(
                 select(AgentTask)

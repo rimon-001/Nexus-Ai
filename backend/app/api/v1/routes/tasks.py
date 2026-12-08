@@ -10,7 +10,7 @@ from app.context.conversation_context import ConversationContextManager
 from app.core.authorization import require_owned_task
 from app.core.policy import (
     build_confirmation_summary,
-    compute_approval_hash,
+    compute_task_approval_hash,
     get_authoritative_risk,
     requires_user_approval,
 )
@@ -84,7 +84,11 @@ async def create_task(
             conversation_id=payload.conversation_id,
             create_if_missing=False,
         )
-        assert conv is not None
+        if conv is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "CONVERSATION_NOT_FOUND", "message": "Conversation not found."},
+            )
         conv_id = conv.id
 
     task = AgentTask(
@@ -105,6 +109,7 @@ async def create_task(
             "input_mode": payload.input_mode,
             "language": payload.language,
             "execution_mode": payload.execution_mode,
+            "original_instruction": payload.instruction,
         },
     )
     db.add(event)
@@ -268,9 +273,22 @@ async def approve_task(
             detail={"code": "NOT_AWAITING_APPROVAL", "message": f"Task is in '{task.status}' state."},
         )
 
+    session_data = await _load_session_data(task.id, db)
+    execution_mode = str(session_data.get("execution_mode") or "supervised")
+
     steps_res = await db.execute(select(TaskStep).where(TaskStep.task_id == task.id))
     steps = list(steps_res.scalars().all())
-    current_hash = compute_approval_hash(steps)
+    current_hash = compute_task_approval_hash(task, steps, execution_mode=execution_mode)
+
+    supplied_hash = (payload.approval_hash or "").strip() if payload else ""
+    if not supplied_hash:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "APPROVAL_HASH_REQUIRED",
+                "message": "Explicit approval_hash is required to approve this task.",
+            },
+        )
 
     planned_res = await db.execute(
         select(TaskEvent)
@@ -284,10 +302,7 @@ async def approve_task(
         else None
     )
 
-    supplied_hash = payload.approval_hash if payload else None
-    if (planned_hash and current_hash != planned_hash) or (
-        supplied_hash and supplied_hash != current_hash
-    ):
+    if not planned_hash or current_hash != planned_hash or supplied_hash != current_hash:
         db.add(
             TaskEvent(
                 task_id=task.id,

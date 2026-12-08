@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.planner import extract_template_step_refs
 from app.agent.responder import synthesize_reply
 from app.core.config import settings
-from app.core.policy import compute_approval_hash, requires_user_approval
+from app.core.policy import compute_task_approval_hash, requires_user_approval
 from app.context.conversation_context import ConversationContextManager
 from app.core.security import AuthenticatedPrincipal
 from app.core.state_machine import transition_task
@@ -17,6 +17,7 @@ from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.execution.registry import tool_registry
 from app.schemas.task import StepStatus, TaskStatus
 from app.tools.base import (
+    SideEffectClass,
     ToolContext,
     ToolInputValidationError,
     ToolOutputValidationError,
@@ -107,12 +108,25 @@ async def _get_task_language(task_id: str, db: AsyncSession) -> str:
     return "en_US"
 
 
+async def _get_task_execution_mode(task_id: str, db: AsyncSession) -> str:
+    res = await db.execute(
+        select(TaskEvent)
+        .where(TaskEvent.task_id == task_id, TaskEvent.event_type == "task.received")
+        .order_by(TaskEvent.created_at.asc())
+    )
+    ev = res.scalars().first()
+    if ev and isinstance(ev.details_json, dict) and ev.details_json.get("execution_mode"):
+        return str(ev.details_json["execution_mode"])
+    return "supervised"
+
+
 async def _verify_pre_execution_policy(
     task: AgentTask,
     raw_steps: list[TaskStep],
     db: AsyncSession,
 ) -> tuple[bool, str | None, str]:
-    current_hash = compute_approval_hash(raw_steps)
+    execution_mode = await _get_task_execution_mode(task.id, db)
+    current_hash = compute_task_approval_hash(task, raw_steps, execution_mode=execution_mode)
     needs_approval = requires_user_approval(raw_steps, tool_registry)
 
     planned_res = await db.execute(
@@ -122,6 +136,14 @@ async def _verify_pre_execution_policy(
     )
     planned_ev = planned_res.scalars().first()
 
+    # Fail closed: execution always requires a valid task.planned event with matching context-bound hash
+    if planned_ev is None or not isinstance(planned_ev.details_json, dict):
+        return False, "APPROVAL_MISSING_OR_INVALID", current_hash
+
+    planned_hash = planned_ev.details_json.get("approval_hash")
+    if not planned_hash or planned_hash != current_hash:
+        return False, "APPROVAL_HASH_MISMATCH", current_hash
+
     approved_res = await db.execute(
         select(TaskEvent)
         .where(TaskEvent.task_id == task.id, TaskEvent.event_type == "task.approved")
@@ -129,20 +151,13 @@ async def _verify_pre_execution_policy(
     )
     approved_ev = approved_res.scalars().first()
 
-    # If neither planned nor approved events exist (direct unit test harness), allow execution
-    if planned_ev is None and approved_ev is None:
-        return True, None, current_hash
-
-    if planned_ev is not None and isinstance(planned_ev.details_json, dict):
-        planned_hash = planned_ev.details_json.get("approval_hash")
-        auto_approved = planned_ev.details_json.get("auto_approved")
-        if planned_hash and planned_hash != current_hash:
+    if needs_approval:
+        if approved_ev is None or not isinstance(approved_ev.details_json, dict):
+            return False, "APPROVAL_MISSING_OR_INVALID", current_hash
+        approved_hash = approved_ev.details_json.get("approval_hash")
+        if not approved_hash or approved_hash != current_hash:
             return False, "APPROVAL_HASH_MISMATCH", current_hash
-        if needs_approval and auto_approved is False:
-            if approved_ev is None:
-                return False, "APPROVAL_MISSING_OR_INVALID", current_hash
-
-    if approved_ev is not None and isinstance(approved_ev.details_json, dict):
+    elif approved_ev is not None and isinstance(approved_ev.details_json, dict):
         approved_hash = approved_ev.details_json.get("approval_hash")
         if approved_hash and approved_hash != current_hash:
             return False, "APPROVAL_HASH_MISMATCH", current_hash
@@ -302,7 +317,7 @@ async def execute_approved_task(
                 continue
 
             try:
-                tool_registry.validate_input(step.tool_id, resolved_args, allow_templates=False)
+                validated_args = tool_registry.validate_input(step.tool_id, resolved_args, allow_templates=False)
             except ToolInputValidationError:
                 step.status = StepStatus.FAILED.value
                 step.verification_status = "failed"
@@ -344,7 +359,7 @@ async def execute_approved_task(
             )
             try:
                 exec_result = await asyncio.wait_for(
-                    tool.execute(resolved_args, ctx),
+                    tool.execute(validated_args, ctx),
                     timeout=effective_timeout,
                 )
                 if exec_result.success:
@@ -358,7 +373,7 @@ async def execute_approved_task(
                         )
                 verified = (
                     await asyncio.wait_for(
-                        tool.verify(resolved_args, exec_result, ctx),
+                        tool.verify(validated_args, exec_result, ctx),
                         timeout=effective_timeout,
                     )
                     if exec_result.success
@@ -375,7 +390,7 @@ async def execute_approved_task(
             if exec_result.success and verified:
                 step.status = StepStatus.SUCCEEDED.value
                 is_external_handoff = (
-                    getattr(tool, "side_effect_class", "") == "external_handoff"
+                    getattr(tool, "side_effect_class", None) == SideEffectClass.CLIENT_HANDOFF
                     or step.tool_id.startswith("device.")
                     or (isinstance(exec_result.data, dict) and "device_action" in exec_result.data)
                 )

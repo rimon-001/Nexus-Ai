@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
 import time
+import uuid
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect
 
@@ -72,5 +74,25 @@ async def health_check():
     """Intentional public liveness endpoint. Exposes no secrets or internal state."""
     return {"status": "ok"}
 
+
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    request_id = str(uuid.uuid4())
+    logger.exception(
+        "unhandled_exception",
+        extra={"request_id": request_id, "method": request.method, "path": request.url.path},
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": {
+                "code": "INTERNAL_ERROR",
+                "message": "An unexpected internal error occurred.",
+                "request_id": request_id,
+            }
+        },
+    )
 
 app.include_router(api_router)

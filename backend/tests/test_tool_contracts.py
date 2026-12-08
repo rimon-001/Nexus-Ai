@@ -26,6 +26,35 @@ from app.tools.base import (
 )
 
 
+
+from sqlalchemy import select as _v051_select
+from app.core.policy import compute_task_approval_hash as _v051_compute_hash
+from app.db.models.task import TaskEvent as _v051_TaskEvent, TaskStep as _v051_TaskStep
+
+
+async def _seed_valid_policy_events(db, task):
+    steps = list(
+        (await db.execute(_v051_select(_v051_TaskStep).where(_v051_TaskStep.task_id == task.id))).scalars().all()
+    )
+    h = _v051_compute_hash(task, steps)
+    db.add(
+        _v051_TaskEvent(
+            task_id=task.id,
+            event_type="task.planned",
+            actor="planner",
+            details_json={"approval_hash": h, "auto_approved": False},
+        )
+    )
+    db.add(
+        _v051_TaskEvent(
+            task_id=task.id,
+            event_type="task.approved",
+            actor="user",
+            details_json={"approval_hash": h},
+        )
+    )
+    await db.flush()
+
 def test_all_registered_tools_expose_complete_typed_contracts():
     meta = tool_registry.metadata()
     assert len(meta) == 10
@@ -194,6 +223,7 @@ def test_engine_enforces_input_validation_per_tool_timeout_and_output_validation
                 )
                 db.add(s1)
                 await db.commit()
+                await _seed_valid_policy_events(db, t1)
                 await execute_approved_task(t1, db, step_timeout_seconds=5.0)
                 step_row = (await db.execute(select(TaskStep).where(TaskStep.id == s1.id))).scalar_one()
                 assert step_row.error_code == "INVALID_TOOL_ARGUMENTS"
@@ -219,6 +249,7 @@ def test_engine_enforces_input_validation_per_tool_timeout_and_output_validation
                 )
                 db.add(s2)
                 await db.commit()
+                await _seed_valid_policy_events(db, t2)
                 await execute_approved_task(t2, db, step_timeout_seconds=5.0)
                 step_row = (await db.execute(select(TaskStep).where(TaskStep.id == s2.id))).scalar_one()
                 assert step_row.error_code == "TOOL_TIMEOUT"
@@ -244,6 +275,7 @@ def test_engine_enforces_input_validation_per_tool_timeout_and_output_validation
                 )
                 db.add(s3)
                 await db.commit()
+                await _seed_valid_policy_events(db, t3)
                 await execute_approved_task(t3, db, step_timeout_seconds=5.0)
                 step_row = (await db.execute(select(TaskStep).where(TaskStep.id == s3.id))).scalar_one()
                 assert step_row.error_code == "INVALID_TOOL_OUTPUT"
