@@ -240,38 +240,15 @@ async def clarify_task(
     db: AsyncSession = Depends(get_db),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ):
+    from app.assistant.orchestrator import assistant_orchestrator
+
     task = await require_owned_task(db, task_id, principal)
-
-    if TaskStatus(task.status) != TaskStatus.AWAITING_CLARIFICATION:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "NOT_AWAITING_CLARIFICATION",
-                "message": f"Task is in '{task.status}' state.",
-            },
-        )
-
-    answer = payload.answer.strip()
-    task.instruction = f"{task.instruction}\n\nUser clarification: {answer}"
-    db.add(
-        TaskEvent(
-            task_id=task.id,
-            event_type="task.clarified",
-            actor="user",
-            details_json={"answer": answer},
-        )
+    return await assistant_orchestrator.clarify_existing_task(
+        task,
+        payload.answer,
+        db,
+        principal,
     )
-    if task.conversation_id:
-        await ConversationContextManager(db).append_message(
-            principal=principal,
-            conversation_id=task.conversation_id,
-            role=MessageRole.USER,
-            content=answer,
-            metadata={"task_id": task.id, "type": "clarification_answer"},
-            commit=False,
-        )
-    await db.flush()
-    return await _run_planning(task, db, principal)
 
 
 @router.post("/{task_id}/approve", response_model=TaskResponse)

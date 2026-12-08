@@ -4,7 +4,13 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.responder import generate_direct_reply
+from app.agent.responder import format_clarification_message, generate_direct_reply
+from app.assistant.clarification import (
+    MAX_CLARIFICATION_ROUNDS,
+    build_clarification_state,
+    compose_clarified_instruction,
+    is_cancel_phrase,
+)
 from app.assistant.intent import IntentGroup, classify_intent
 from app.context.builder import ContextBuilder
 from app.context.contact_resolver import ContactAliasResolver
@@ -18,7 +24,7 @@ from app.core.policy import (
 from app.core.security import AuthenticatedPrincipal
 from app.core.state_machine import transition_task
 from app.db.models.conversation import Conversation, MessageRole
-from app.db.models.task import AgentTask, TaskEvent, TaskStep
+from app.db.models.task import AgentTask, TaskEvent, TaskStep, utc_now
 from app.schemas.assistant import (
     AssistantTurnMode,
     AssistantTurnRequest,
@@ -54,6 +60,55 @@ async def _load_session_data(task_id: str, db: AsyncSession) -> dict:
     )
     ev = res.scalars().first()
     return dict(ev.details_json) if ev and isinstance(ev.details_json, dict) else {}
+
+
+async def _load_task_events(task_id: str, db: AsyncSession) -> list[TaskEvent]:
+    res = await db.execute(
+        select(TaskEvent)
+        .where(TaskEvent.task_id == task_id)
+        .order_by(TaskEvent.created_at.asc())
+    )
+    return list(res.scalars().all())
+
+
+async def _fail_clarification_limit(
+    task: AgentTask,
+    db: AsyncSession,
+    principal: AuthenticatedPrincipal,
+    *,
+    rounds_used: int,
+    language: str,
+) -> TaskResponse:
+    limit_msg = format_clarification_message(
+        "clarification_limit_exceeded",
+        language,
+        max_rounds=MAX_CLARIFICATION_ROUNDS,
+    )
+    transition_task(task, TaskStatus.FAILED)
+    task.completed_at = utc_now()
+    db.add(
+        TaskEvent(
+            task_id=task.id,
+            event_type="task.clarification_limit_exceeded",
+            actor="assistant_orchestrator",
+            details_json={
+                "rounds_used": rounds_used,
+                "max_rounds": MAX_CLARIFICATION_ROUNDS,
+            },
+        )
+    )
+    if task.conversation_id:
+        await ConversationContextManager(db).append_message(
+            principal=principal,
+            conversation_id=task.conversation_id,
+            role=MessageRole.ASSISTANT,
+            content=limit_msg,
+            metadata={"task_id": task.id, "type": "clarification_limit_exceeded"},
+            commit=False,
+        )
+    await db.commit()
+    await db.refresh(task)
+    return _task_response(task, clarification_question=limit_msg)
 
 
 async def _require_owned_conversation(
@@ -93,6 +148,13 @@ class AssistantOrchestrator:
         await db.flush()
 
         session_data = await _load_session_data(task.id, db)
+        task_events = await _load_task_events(task.id, db)
+        clar_state = build_clarification_state(
+            task.instruction,
+            task_events,
+            fallback_language=str(session_data.get('language') or 'en'),
+        )
+        active_language = str(session_data.get('language') or clar_state.language or 'en')
 
         # Resolve contact aliases only when a communication target name is referenced (no explicit phone number)
         resolved_entities: list[dict] = []
@@ -108,17 +170,28 @@ class AssistantOrchestrator:
                 )
             if contact_res.status in ("ambiguous", "not_found"):
                 transition_task(task, TaskStatus.VALIDATING)
+                if clar_state.rounds_used >= MAX_CLARIFICATION_ROUNDS:
+                    return await _fail_clarification_limit(
+                        task,
+                        db,
+                        principal,
+                        rounds_used=clar_state.rounds_used,
+                        language=active_language,
+                    )
                 transition_task(task, TaskStatus.AWAITING_CLARIFICATION)
                 if contact_res.status == "ambiguous":
                     options = ", ".join(contact_res.candidate_names)
-                    question = (
-                        f"Multiple contacts match '{contact_res.query}' ({options}). "
-                        "Please specify the exact recipient name or phone number."
+                    question = format_clarification_message(
+                        "contact_ambiguous",
+                        active_language,
+                        query=contact_res.query,
+                        options=options,
                     )
                 else:
-                    question = (
-                        f"No saved contact found for '{contact_res.query}'. "
-                        "Please provide the exact phone number or save the contact first."
+                    question = format_clarification_message(
+                        "contact_not_found",
+                        active_language,
+                        query=contact_res.query,
                     )
                 task.objective = "Clarify contact recipient"
                 db.add(
@@ -182,7 +255,18 @@ class AssistantOrchestrator:
         task.plan_version = plan.plan_version
 
         if plan.requires_clarification:
-            question = (plan.clarification_question or "Please clarify your request.").strip()
+            if clar_state.rounds_used >= MAX_CLARIFICATION_ROUNDS:
+                return await _fail_clarification_limit(
+                    task,
+                    db,
+                    principal,
+                    rounds_used=clar_state.rounds_used,
+                    language=active_language,
+                )
+            question = (
+                plan.clarification_question
+                or format_clarification_message("generic", active_language)
+            ).strip()
             transition_task(task, TaskStatus.AWAITING_CLARIFICATION)
             db.add(
                 TaskEvent(
@@ -271,6 +355,109 @@ class AssistantOrchestrator:
 
 
 
+    async def clarify_existing_task(
+        self,
+        task: AgentTask,
+        answer: str,
+        db: AsyncSession,
+        principal: AuthenticatedPrincipal,
+    ) -> TaskResponse:
+        if TaskStatus(task.status) != TaskStatus.AWAITING_CLARIFICATION:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "NOT_AWAITING_CLARIFICATION",
+                    "message": f"Task is in '{task.status}' state.",
+                },
+            )
+
+        cleaned_answer = answer.strip()
+        session_data = await _load_session_data(task.id, db)
+        events = await _load_task_events(task.id, db)
+        clar_state = build_clarification_state(
+            task.instruction,
+            events,
+            fallback_language=str(session_data.get("language") or "en"),
+        )
+        active_language = str(session_data.get("language") or clar_state.language or "en")
+
+        if is_cancel_phrase(cleaned_answer):
+            cancel_msg = format_clarification_message("clarification_cancelled", active_language)
+            transition_task(task, TaskStatus.CANCELLED)
+            task.completed_at = utc_now()
+            db.add(
+                TaskEvent(
+                    task_id=task.id,
+                    event_type="task.clarified",
+                    actor="user",
+                    details_json={"answer": cleaned_answer, "cancelled": True},
+                )
+            )
+            db.add(
+                TaskEvent(
+                    task_id=task.id,
+                    event_type="task.cancelled",
+                    actor="user",
+                    details_json={"reason": "cancelled_during_clarification"},
+                )
+            )
+            if task.conversation_id:
+                conv_mgr = ConversationContextManager(db)
+                await conv_mgr.append_message(
+                    principal=principal,
+                    conversation_id=task.conversation_id,
+                    role=MessageRole.USER,
+                    content=cleaned_answer,
+                    metadata={"task_id": task.id, "type": "clarification_cancel"},
+                    commit=False,
+                )
+                await conv_mgr.append_message(
+                    principal=principal,
+                    conversation_id=task.conversation_id,
+                    role=MessageRole.ASSISTANT,
+                    content=cancel_msg,
+                    metadata={"task_id": task.id, "type": "task_cancelled"},
+                    commit=False,
+                )
+            await db.commit()
+            await db.refresh(task)
+            return _task_response(task, clarification_question=cancel_msg)
+
+        db.add(
+            TaskEvent(
+                task_id=task.id,
+                event_type="task.clarified",
+                actor="user",
+                details_json={"answer": cleaned_answer, "round": clar_state.rounds_used + 1},
+            )
+        )
+        if task.conversation_id:
+            await ConversationContextManager(db).append_message(
+                principal=principal,
+                conversation_id=task.conversation_id,
+                role=MessageRole.USER,
+                content=cleaned_answer,
+                metadata={"task_id": task.id, "type": "clarification_answer"},
+                commit=False,
+            )
+
+        updated_events = list(events) + [
+            TaskEvent(
+                task_id=task.id,
+                event_type="task.clarified",
+                actor="user",
+                details_json={"answer": cleaned_answer, "round": clar_state.rounds_used + 1},
+            )
+        ]
+        updated_state = build_clarification_state(
+            task.instruction,
+            updated_events,
+            fallback_language=active_language,
+        )
+        task.instruction = compose_clarified_instruction(updated_state)
+        await db.flush()
+        return await self.plan_existing_task(task, db, principal)
+
     async def handle_turn(
         self,
         payload: AssistantTurnRequest,
@@ -282,6 +469,56 @@ class AssistantOrchestrator:
             await _require_owned_conversation(db, principal, conv_id)
 
         intent = classify_intent(payload.message, language_hint=payload.language)
+
+        # 0. Resume pending clarification in this conversation instead of spawning a duplicate task
+        if conv_id is not None:
+            pending_res = await db.execute(
+                select(AgentTask)
+                .where(
+                    AgentTask.user_id == principal.user_id,
+                    AgentTask.conversation_id == conv_id,
+                    AgentTask.status == TaskStatus.AWAITING_CLARIFICATION.value,
+                )
+                .order_by(AgentTask.updated_at.desc())
+            )
+            pending_task = pending_res.scalars().first()
+            if pending_task is not None:
+                task_res = await self.clarify_existing_task(
+                    pending_task,
+                    payload.message,
+                    db,
+                    principal,
+                )
+                if task_res.status == TaskStatus.CANCELLED:
+                    return AssistantTurnResponse(
+                        mode=AssistantTurnMode.DIRECT_REPLY,
+                        reply=task_res.clarification_question
+                        or format_clarification_message("clarification_cancelled", intent.detected_language),
+                        intent=intent,
+                        conversation_id=payload.conversation_id,
+                        task=task_res,
+                    )
+                if task_res.status == TaskStatus.AWAITING_CLARIFICATION:
+                    return AssistantTurnResponse(
+                        mode=AssistantTurnMode.CLARIFICATION,
+                        reply=task_res.clarification_question
+                        or format_clarification_message("generic", intent.detected_language),
+                        intent=intent,
+                        conversation_id=payload.conversation_id,
+                        task=task_res,
+                    )
+                reply_text = (
+                    task_res.clarification_question
+                    or task_res.objective
+                    or f"Task {task_res.status.value}."
+                )
+                return AssistantTurnResponse(
+                    mode=AssistantTurnMode.TASK,
+                    reply=reply_text,
+                    intent=intent,
+                    conversation_id=payload.conversation_id,
+                    task=task_res,
+                )
 
         # 1. Fail-closed refusal for unsafe/unsupported requests
         if intent.intent_group == IntentGroup.UNSUPPORTED_OR_UNSAFE:
@@ -418,6 +655,7 @@ class AssistantOrchestrator:
                     "language": payload.language or intent.detected_language,
                     "execution_mode": payload.execution_mode,
                     "intent_group": intent.intent_group.value,
+                    "original_instruction": payload.message,
                 },
             )
         )
