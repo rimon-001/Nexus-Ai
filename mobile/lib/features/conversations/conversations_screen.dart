@@ -50,29 +50,15 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
   }
 
   Future<void> _createDialog() async {
-    final controller = TextEditingController();
     final title = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('New Conversation'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(
-            labelText: 'Title (optional)',
-            hintText: 'e.g., Project Planning',
-          ),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: const Text('Create'),
-          ),
-        ],
+      builder: (_) => const _ConversationTitleDialog(
+        dialogTitle: 'New Conversation',
+        labelText: 'Title (optional)',
+        hintText: 'e.g., Project Planning',
+        confirmLabel: 'Create',
       ),
     );
-    controller.dispose();
     if (title == null) return;
     try {
       final created = await widget.api.createConversation(title: title);
@@ -89,26 +75,15 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
   }
 
   Future<void> _renameDialog(Map<String, dynamic> conv) async {
-    final controller = TextEditingController(text: conv['title'] as String? ?? '');
     final updatedTitle = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename Conversation'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(labelText: 'Title'),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: const Text('Save'),
-          ),
-        ],
+      builder: (_) => _ConversationTitleDialog(
+        dialogTitle: 'Rename Conversation',
+        labelText: 'Title',
+        confirmLabel: 'Save',
+        initialValue: conv['title'] as String? ?? '',
       ),
     );
-    controller.dispose();
     if (updatedTitle == null || updatedTitle.trim().isEmpty) return;
     try {
       final id = conv['conversation_id'] as String;
@@ -253,6 +228,63 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
                         },
                       ),
                     ),
+    );
+  }
+}
+
+class _ConversationTitleDialog extends StatefulWidget {
+  final String dialogTitle;
+  final String labelText;
+  final String? hintText;
+  final String confirmLabel;
+  final String initialValue;
+
+  const _ConversationTitleDialog({
+    required this.dialogTitle,
+    required this.labelText,
+    required this.confirmLabel,
+    this.hintText,
+    this.initialValue = '',
+  });
+
+  @override
+  State<_ConversationTitleDialog> createState() => _ConversationTitleDialogState();
+}
+
+class _ConversationTitleDialogState extends State<_ConversationTitleDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.dialogTitle),
+      content: TextField(
+        controller: _controller,
+        decoration: InputDecoration(
+          labelText: widget.labelText,
+          hintText: widget.hintText,
+        ),
+        onSubmitted: (_) => Navigator.pop(context, _controller.text),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _controller.text),
+          child: Text(widget.confirmLabel),
+        ),
+      ],
     );
   }
 }

@@ -20,7 +20,6 @@ class _MemoryScreenState extends State<MemoryScreen> {
     'temporary_fact',
     'person_relationship',
   ];
-  static const _sensitivities = ['normal', 'sensitive', 'private'];
 
   final _searchController = TextEditingController();
   List<Map<String, dynamic>> _items = [];
@@ -65,116 +64,36 @@ class _MemoryScreenState extends State<MemoryScreen> {
   }
 
   Future<void> _openEditor([Map<String, dynamic>? existing]) async {
-    final titleCtrl = TextEditingController(text: existing?['title'] as String? ?? '');
-    final contentCtrl = TextEditingController(text: existing?['content'] as String? ?? '');
-    final tagsCtrl = TextEditingController(
-      text: ((existing?['tags'] as List?) ?? const []).join(', '),
-    );
-    String category = existing?['category'] as String? ?? 'explicit_note';
-    String sensitivity = existing?['sensitivity'] as String? ?? 'normal';
-
-    final saved = await showDialog<bool>(
+    final result = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: Text(existing == null ? 'Add Memory' : 'Edit Memory'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: titleCtrl,
-                  decoration: const InputDecoration(labelText: 'Title'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: contentCtrl,
-                  maxLines: 3,
-                  decoration: const InputDecoration(labelText: 'Content'),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: tagsCtrl,
-                  decoration: const InputDecoration(labelText: 'Tags (comma-separated)'),
-                ),
-                const SizedBox(height: 12),
-                const Text('Category', style: TextStyle(fontWeight: FontWeight.w600)),
-                const SizedBox(height: 4),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  children: _categories.map((c) {
-                    return ChoiceChip(
-                      label: Text(c.replaceAll('_', ' ')),
-                      selected: category == c,
-                      onSelected: (_) => setDialogState(() => category = c),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 12),
-                const Text('Sensitivity', style: TextStyle(fontWeight: FontWeight.w600)),
-                const SizedBox(height: 4),
-                Wrap(
-                  spacing: 6,
-                  children: _sensitivities.map((s) {
-                    return ChoiceChip(
-                      label: Text(s.toUpperCase()),
-                      selected: sensitivity == s,
-                      onSelected: (_) => setDialogState(() => sensitivity = s),
-                    );
-                  }).toList(),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Save'),
-            ),
-          ],
-        ),
-      ),
+      builder: (_) => _MemoryEditorDialog(existing: existing),
     );
-
-    if (saved == true && titleCtrl.text.trim().isNotEmpty && contentCtrl.text.trim().isNotEmpty) {
-      final tags = tagsCtrl.text
-          .split(',')
-          .map((t) => t.trim())
-          .where((t) => t.isNotEmpty)
-          .toList();
-      try {
-        if (existing == null) {
-          await widget.api.createMemory(
-            title: titleCtrl.text,
-            content: contentCtrl.text,
-            category: category,
-            sensitivity: sensitivity,
-            tags: tags,
-          );
-        } else {
-          await widget.api.updateMemory(
-            existing['memory_id'] as String,
-            title: titleCtrl.text,
-            content: contentCtrl.text,
-            category: category,
-            sensitivity: sensitivity,
-            tags: tags,
-          );
-        }
-        await _load();
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
-        }
+    if (result == null) return;
+    try {
+      if (existing == null) {
+        await widget.api.createMemory(
+          title: result['title'] as String,
+          content: result['content'] as String,
+          category: result['category'] as String,
+          sensitivity: result['sensitivity'] as String,
+          tags: (result['tags'] as List<String>),
+        );
+      } else {
+        await widget.api.updateMemory(
+          existing['memory_id'] as String,
+          title: result['title'] as String,
+          content: result['content'] as String,
+          category: result['category'] as String,
+          sensitivity: result['sensitivity'] as String,
+          tags: (result['tags'] as List<String>),
+        );
+      }
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
       }
     }
-
-    titleCtrl.dispose();
-    contentCtrl.dispose();
-    tagsCtrl.dispose();
   }
 
   Future<void> _deleteMemory(Map<String, dynamic> item) async {
@@ -347,6 +266,132 @@ class _MemoryScreenState extends State<MemoryScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _MemoryEditorDialog extends StatefulWidget {
+  final Map<String, dynamic>? existing;
+
+  const _MemoryEditorDialog({this.existing});
+
+  @override
+  State<_MemoryEditorDialog> createState() => _MemoryEditorDialogState();
+}
+
+class _MemoryEditorDialogState extends State<_MemoryEditorDialog> {
+  static const _categories = [
+    'explicit_note',
+    'preference',
+    'stable_context',
+    'project_goal',
+    'ongoing_task',
+    'temporary_fact',
+    'person_relationship',
+  ];
+  static const _sensitivities = ['normal', 'sensitive', 'private'];
+
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _contentCtrl;
+  late final TextEditingController _tagsCtrl;
+  late String _category;
+  late String _sensitivity;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleCtrl = TextEditingController(text: widget.existing?['title'] as String? ?? '');
+    _contentCtrl = TextEditingController(text: widget.existing?['content'] as String? ?? '');
+    _tagsCtrl = TextEditingController(
+      text: ((widget.existing?['tags'] as List?) ?? const []).join(', '),
+    );
+    _category = widget.existing?['category'] as String? ?? 'explicit_note';
+    _sensitivity = widget.existing?['sensitivity'] as String? ?? 'normal';
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _contentCtrl.dispose();
+    _tagsCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.existing == null ? 'Add Memory' : 'Edit Memory'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _titleCtrl,
+              decoration: const InputDecoration(labelText: 'Title'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _contentCtrl,
+              maxLines: 3,
+              decoration: const InputDecoration(labelText: 'Content'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _tagsCtrl,
+              decoration: const InputDecoration(labelText: 'Tags (comma-separated)'),
+            ),
+            const SizedBox(height: 12),
+            const Text('Category', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: _categories.map((c) {
+                return ChoiceChip(
+                  label: Text(c.replaceAll('_', ' ')),
+                  selected: _category == c,
+                  onSelected: (_) => setState(() => _category = c),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 12),
+            const Text('Sensitivity', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              children: _sensitivities.map((s) {
+                return ChoiceChip(
+                  label: Text(s.toUpperCase()),
+                  selected: _sensitivity == s,
+                  onSelected: (_) => setState(() => _sensitivity = s),
+                );
+              }).toList(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: () {
+            if (_titleCtrl.text.trim().isEmpty || _contentCtrl.text.trim().isEmpty) return;
+            final tags = _tagsCtrl.text
+                .split(',')
+                .map((t) => t.trim())
+                .where((t) => t.isNotEmpty)
+                .toList();
+            Navigator.pop(context, {
+              'title': _titleCtrl.text.trim(),
+              'content': _contentCtrl.text.trim(),
+              'category': _category,
+              'sensitivity': _sensitivity,
+              'tags': tags,
+            });
+          },
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

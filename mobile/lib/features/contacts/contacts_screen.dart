@@ -59,87 +59,36 @@ class _ContactsScreenState extends State<ContactsScreen> {
   }
 
   Future<void> _openEditor([Map<String, dynamic>? existing]) async {
-    final aliasCtrl = TextEditingController(text: existing?['alias'] as String? ?? '');
-    final nameCtrl = TextEditingController(text: existing?['display_name'] as String? ?? '');
-    final phoneCtrl = TextEditingController(text: existing?['phone_number'] as String? ?? '');
-    final relCtrl = TextEditingController(text: existing?['relationship_label'] as String? ?? '');
-    final notesCtrl = TextEditingController(text: existing?['notes'] as String? ?? '');
-
-    final saved = await showDialog<bool>(
+    final result = await showDialog<Map<String, String>>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(existing == null ? 'Add Contact Alias' : 'Edit Contact Alias'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: aliasCtrl,
-                decoration: const InputDecoration(labelText: 'Alias (e.g., Dad, Rafi)'),
-              ),
-              TextField(
-                controller: nameCtrl,
-                decoration: const InputDecoration(labelText: 'Display Name'),
-              ),
-              TextField(
-                controller: phoneCtrl,
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(labelText: 'Phone Number'),
-              ),
-              TextField(
-                controller: relCtrl,
-                decoration: const InputDecoration(labelText: 'Relationship (optional)'),
-              ),
-              TextField(
-                controller: notesCtrl,
-                decoration: const InputDecoration(labelText: 'Notes (optional)'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
-        ],
-      ),
+      builder: (_) => _ContactEditorDialog(existing: existing),
     );
-
-    if (saved == true &&
-        aliasCtrl.text.trim().isNotEmpty &&
-        nameCtrl.text.trim().isNotEmpty &&
-        phoneCtrl.text.trim().isNotEmpty) {
-      try {
-        if (existing == null) {
-          await widget.api.createContact(
-            alias: aliasCtrl.text,
-            displayName: nameCtrl.text,
-            phoneNumber: phoneCtrl.text,
-            relationshipLabel: relCtrl.text,
-            notes: notesCtrl.text,
-          );
-        } else {
-          await widget.api.updateContact(
-            existing['contact_id'] as String,
-            alias: aliasCtrl.text,
-            displayName: nameCtrl.text,
-            phoneNumber: phoneCtrl.text,
-            relationshipLabel: relCtrl.text,
-            notes: notesCtrl.text,
-          );
-        }
-        await _load();
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
-        }
+    if (result == null) return;
+    try {
+      if (existing == null) {
+        await widget.api.createContact(
+          alias: result['alias']!,
+          displayName: result['display_name']!,
+          phoneNumber: result['phone_number']!,
+          relationshipLabel: result['relationship_label'],
+          notes: result['notes'],
+        );
+      } else {
+        await widget.api.updateContact(
+          existing['contact_id'] as String,
+          alias: result['alias'],
+          displayName: result['display_name'],
+          phoneNumber: result['phone_number'],
+          relationshipLabel: result['relationship_label'],
+          notes: result['notes'],
+        );
+      }
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
       }
     }
-
-    aliasCtrl.dispose();
-    nameCtrl.dispose();
-    phoneCtrl.dispose();
-    relCtrl.dispose();
-    notesCtrl.dispose();
   }
 
   Future<void> _deleteContact(Map<String, dynamic> item) async {
@@ -259,6 +208,98 @@ class _ContactsScreenState extends State<ContactsScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ContactEditorDialog extends StatefulWidget {
+  final Map<String, dynamic>? existing;
+
+  const _ContactEditorDialog({this.existing});
+
+  @override
+  State<_ContactEditorDialog> createState() => _ContactEditorDialogState();
+}
+
+class _ContactEditorDialogState extends State<_ContactEditorDialog> {
+  late final TextEditingController _aliasCtrl;
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _phoneCtrl;
+  late final TextEditingController _relCtrl;
+  late final TextEditingController _notesCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _aliasCtrl = TextEditingController(text: widget.existing?['alias'] as String? ?? '');
+    _nameCtrl = TextEditingController(text: widget.existing?['display_name'] as String? ?? '');
+    _phoneCtrl = TextEditingController(text: widget.existing?['phone_number'] as String? ?? '');
+    _relCtrl = TextEditingController(text: widget.existing?['relationship_label'] as String? ?? '');
+    _notesCtrl = TextEditingController(text: widget.existing?['notes'] as String? ?? '');
+  }
+
+  @override
+  void dispose() {
+    _aliasCtrl.dispose();
+    _nameCtrl.dispose();
+    _phoneCtrl.dispose();
+    _relCtrl.dispose();
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.existing == null ? 'Add Contact Alias' : 'Edit Contact Alias'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _aliasCtrl,
+              decoration: const InputDecoration(labelText: 'Alias (e.g., Dad, Rafi)'),
+            ),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(labelText: 'Display Name'),
+            ),
+            TextField(
+              controller: _phoneCtrl,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(labelText: 'Phone Number'),
+            ),
+            TextField(
+              controller: _relCtrl,
+              decoration: const InputDecoration(labelText: 'Relationship (optional)'),
+            ),
+            TextField(
+              controller: _notesCtrl,
+              decoration: const InputDecoration(labelText: 'Notes (optional)'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: () {
+            if (_aliasCtrl.text.trim().isEmpty ||
+                _nameCtrl.text.trim().isEmpty ||
+                _phoneCtrl.text.trim().isEmpty) {
+              return;
+            }
+            Navigator.pop(context, {
+              'alias': _aliasCtrl.text.trim(),
+              'display_name': _nameCtrl.text.trim(),
+              'phone_number': _phoneCtrl.text.trim(),
+              'relationship_label': _relCtrl.text.trim(),
+              'notes': _notesCtrl.text.trim(),
+            });
+          },
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }
