@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.routes import contacts, conversations, tasks, tools, vision
+from app.api.v1.routes import contacts, conversations, memory, tasks, tools, vision
 from app.db.session import get_db
 
 api_router = APIRouter(prefix="/api/v1")
@@ -11,6 +11,7 @@ api_router.include_router(tools.router)
 api_router.include_router(vision.router)
 api_router.include_router(contacts.router)
 api_router.include_router(conversations.router)
+api_router.include_router(memory.router)
 
 
 @api_router.get("/health", tags=["system"])

@@ -238,6 +238,115 @@ class MemoryService:
         return imported
 
 
+    async def list_entries(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        limit: int = 20,
+        offset: int = 0,
+        category: MemoryCategory | None = None,
+        sensitivity: MemorySensitivity | None = None,
+        query: str | None = None,
+    ) -> list[MemoryEntry]:
+        if not principal or not principal.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "UNAUTHORIZED", "message": "Missing authenticated principal."},
+            )
+
+        now = utc_now()
+        stmt = select(MemoryEntry).where(
+            MemoryEntry.owner_user_id == principal.user_id,
+            MemoryEntry.deleted_at.is_(None),
+            or_(MemoryEntry.expires_at.is_(None), MemoryEntry.expires_at > now),
+        )
+        if category is not None:
+            stmt = stmt.where(MemoryEntry.category == category.value)
+        if sensitivity is not None:
+            stmt = stmt.where(MemoryEntry.sensitivity == sensitivity.value)
+        if query and query.strip():
+            like = f"%{query.strip()}%"
+            stmt = stmt.where(
+                or_(MemoryEntry.title.ilike(like), MemoryEntry.content.ilike(like))
+            )
+
+        stmt = (
+            stmt.order_by(MemoryEntry.updated_at.desc(), MemoryEntry.id.desc())
+            .limit(min(max(limit, 1), 100))
+            .offset(max(offset, 0))
+        )
+        return list((await self.db.execute(stmt)).scalars().all())
+
+    async def get_entry(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        entry_id: str,
+    ) -> MemoryEntry | None:
+        if not principal or not principal.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "UNAUTHORIZED", "message": "Missing authenticated principal."},
+            )
+
+        now = utc_now()
+        res = await self.db.execute(
+            select(MemoryEntry).where(
+                MemoryEntry.id == entry_id,
+                MemoryEntry.owner_user_id == principal.user_id,
+                MemoryEntry.deleted_at.is_(None),
+                or_(MemoryEntry.expires_at.is_(None), MemoryEntry.expires_at > now),
+            )
+        )
+        return res.scalar_one_or_none()
+
+    async def update_entry(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        entry_id: str,
+        title: str | None = None,
+        content: str | None = None,
+        category: MemoryCategory | None = None,
+        sensitivity: MemorySensitivity | None = None,
+        tags: Iterable[str] | None = None,
+        commit: bool = True,
+    ) -> MemoryEntry | None:
+        entry = await self.get_entry(principal=principal, entry_id=entry_id)
+        if entry is None:
+            return None
+
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={"code": "INVALID_TITLE", "message": "Memory title cannot be empty."},
+                )
+            entry.title = clean_title
+        if content is not None:
+            clean_content = content.strip()
+            if not clean_content:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={"code": "INVALID_CONTENT", "message": "Memory content cannot be empty."},
+                )
+            entry.content = clean_content
+        if category is not None:
+            entry.category = category.value
+        if sensitivity is not None:
+            entry.sensitivity = sensitivity.value
+        if tags is not None:
+            entry.tags_json = list(dict.fromkeys(t.strip() for t in tags if t and t.strip()))
+
+        entry.updated_at = utc_now()
+        if commit:
+            await self.db.commit()
+            await self.db.refresh(entry)
+        else:
+            await self.db.flush()
+        return entry
+
 class MemoryRetrievalService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
