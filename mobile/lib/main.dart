@@ -7,6 +7,11 @@ import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:mobile/core/api/nexus_api_client.dart';
+import 'package:mobile/features/contacts/contacts_screen.dart';
+import 'package:mobile/features/conversations/conversations_screen.dart';
+import 'package:mobile/features/memory/memory_screen.dart';
+import 'package:mobile/features/settings/settings_screen.dart';
 
 typedef ApiKeyReader = Future<String?> Function();
 typedef ApiKeyWriter = Future<void> Function(String value);
@@ -98,6 +103,10 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
   final FlutterSecureStorage _secureStorage = const FlutterSecureStorage();
   late final http.Client _client;
+  late final NexusApiClient _api;
+  int _selectedTabIndex = 0;
+  String? _activeConversationId;
+  String? _activeConversationTitle;
   late String _baseUrl;
   late String _apiKey;
 
@@ -125,6 +134,11 @@ class _NexusDashboardState extends State<NexusDashboard> {
     _client = widget.httpClient ?? http.Client();
     _baseUrl = widget.initialBaseUrl ?? _defaultApiUrl;
     _apiKey = widget.initialApiKey ?? _defaultApiKey;
+    _api = NexusApiClient(
+      client: _client,
+      baseUrlProvider: () => _baseUrl,
+      apiKeyProvider: () => _apiKey,
+    );
     _initApp();
   }
 
@@ -162,6 +176,29 @@ class _NexusDashboardState extends State<NexusDashboard> {
     try {
       await _secureStorage.write(key: _secureKeyName, value: value);
     } catch (_) {}
+  }
+
+  Future<void> _saveCredentialsFromSettings(String url, String key) async {
+    final cleanedUrl = url.trim().replaceAll(RegExp(r'/+$'), '');
+    final prefs = await SharedPreferences.getInstance();
+    if (cleanedUrl.isNotEmpty) {
+      await prefs.setString('nexus_api_url', cleanedUrl);
+    }
+    await _writeStoredApiKey(key.trim());
+    if (!mounted) return;
+    setState(() {
+      if (cleanedUrl.isNotEmpty) _baseUrl = cleanedUrl;
+      _apiKey = key.trim();
+    });
+    _fetchTasks();
+  }
+
+  Future<void> _resetCredentialsFromSettings() async {
+    await _writeStoredApiKey('');
+    if (!mounted) return;
+    setState(() {
+      _apiKey = '';
+    });
   }
 
   Future<bool> _launchExternal(Uri uri) async {
@@ -384,6 +421,8 @@ class _NexusDashboardState extends State<NexusDashboard> {
           'input_mode': wasListening ? 'voice' : 'text',
           'language': _localeId,
           'execution_mode': 'supervised',
+          if (_activeConversationId != null)
+            'conversation_id': _activeConversationId,
         }),
       );
       if (createRes.statusCode != 202) {
@@ -783,6 +822,76 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
   @override
   Widget build(BuildContext context) {
+    Widget activeBody;
+    switch (_selectedTabIndex) {
+      case 1:
+        activeBody = ConversationsScreen(
+          api: _api,
+          activeConversationId: _activeConversationId,
+          onSelectActive: (id, title) {
+            setState(() {
+              _activeConversationId = id;
+              _activeConversationTitle = title;
+            });
+          },
+        );
+        break;
+      case 2:
+        activeBody = MemoryScreen(api: _api);
+        break;
+      case 3:
+        activeBody = ContactsScreen(api: _api);
+        break;
+      case 4:
+        activeBody = SettingsScreen(
+          api: _api,
+          baseUrl: _baseUrl,
+          apiKey: _apiKey,
+          onSaveCredentials: _saveCredentialsFromSettings,
+          onResetCredentials: _resetCredentialsFromSettings,
+        );
+        break;
+      default:
+        activeBody = _buildAssistantTab(context);
+    }
+
+    return Scaffold(
+      body: activeBody,
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _selectedTabIndex,
+        onDestinationSelected: (idx) => setState(() => _selectedTabIndex = idx),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.assistant_outlined),
+            selectedIcon: Icon(Icons.assistant),
+            label: 'Assistant',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.chat_bubble_outline),
+            selectedIcon: Icon(Icons.chat_bubble),
+            label: 'Chats',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.psychology_outlined),
+            selectedIcon: Icon(Icons.psychology),
+            label: 'Memory',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.contacts_outlined),
+            selectedIcon: Icon(Icons.contacts),
+            label: 'Contacts',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.tune_outlined),
+            selectedIcon: Icon(Icons.tune),
+            label: 'Settings',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAssistantTab(BuildContext context) {
     final status = _selectedTask?['status']?.toString() ?? '';
     final outputs = _extractOutputs();
     final reply = _extractReply();
@@ -825,6 +934,21 @@ class _NexusDashboardState extends State<NexusDashboard> {
         padding: const EdgeInsets.all(16),
         child: Column(
           children: [
+            if (_activeConversationId != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: InputChip(
+                    avatar: const Icon(Icons.chat_bubble, size: 16),
+                    label: Text('Chat: ${_activeConversationTitle ?? "Active"}'),
+                    onDeleted: () => setState(() {
+                      _activeConversationId = null;
+                      _activeConversationTitle = null;
+                    }),
+                  ),
+                ),
+              ),
             Row(
               children: [
                 IconButton.filledTonal(
@@ -870,7 +994,7 @@ class _NexusDashboardState extends State<NexusDashboard> {
 
             if (_selectedTask != null)
               ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 340),
+                constraints: const BoxConstraints(maxHeight: 290),
                 child: Card(
                   child: SingleChildScrollView(
                     padding: const EdgeInsets.all(16),
