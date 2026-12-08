@@ -127,18 +127,85 @@ class ContactAliasResolver:
             await self.db.flush()
         return row
 
-    async def list_aliases(self, *, principal: AuthenticatedPrincipal) -> list[ContactAlias]:
+    async def list_aliases(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        query: str | None = None,
+    ) -> list[ContactAlias]:
         if not principal or not principal.user_id:
             return []
+        stmt = select(ContactAlias).where(
+            ContactAlias.owner_user_id == principal.user_id,
+            ContactAlias.deleted_at.is_(None),
+        )
+        if query and query.strip():
+            q_low = query.strip().lower()
+            rows = list(
+                (await self.db.execute(stmt.order_by(ContactAlias.display_name.asc()))).scalars().all()
+            )
+            return [
+                r
+                for r in rows
+                if q_low in r.alias_normalized
+                or q_low in r.display_name.lower()
+                or q_low in r.phone_number.lower()
+                or (r.relationship_label and q_low in r.relationship_label.lower())
+            ]
+        res = await self.db.execute(stmt.order_by(ContactAlias.display_name.asc()))
+        return list(res.scalars().all())
+
+    async def get_alias(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        contact_id: str,
+    ) -> ContactAlias | None:
+        if not principal or not principal.user_id:
+            return None
         res = await self.db.execute(
-            select(ContactAlias)
-            .where(
+            select(ContactAlias).where(
+                ContactAlias.id == contact_id,
                 ContactAlias.owner_user_id == principal.user_id,
                 ContactAlias.deleted_at.is_(None),
             )
-            .order_by(ContactAlias.display_name.asc())
         )
-        return list(res.scalars().all())
+        return res.scalar_one_or_none()
+
+    async def update_alias(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        contact_id: str,
+        alias: str | None = None,
+        display_name: str | None = None,
+        phone_number: str | None = None,
+        relationship_label: str | None = None,
+        notes: str | None = None,
+        commit: bool = True,
+    ) -> ContactAlias | None:
+        row = await self.get_alias(principal=principal, contact_id=contact_id)
+        if row is None:
+            return None
+        if alias is not None:
+            clean_alias = " ".join(alias.strip().split())
+            row.alias = clean_alias
+            row.alias_normalized = normalize_alias(clean_alias)
+        if display_name is not None:
+            row.display_name = " ".join(display_name.strip().split())
+        if phone_number is not None:
+            row.phone_number = phone_number.strip().replace(" ", "")
+        if relationship_label is not None:
+            row.relationship_label = relationship_label.strip() or None
+        if notes is not None:
+            row.notes = notes.strip() or None
+        row.updated_at = utc_now()
+        if commit:
+            await self.db.commit()
+            await self.db.refresh(row)
+        else:
+            await self.db.flush()
+        return row
 
     async def delete_alias(
         self,

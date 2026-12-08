@@ -241,3 +241,71 @@ def test_contacts_api_crud_isolation_and_planner_never_receives_full_contact_lis
     finally:
         app.dependency_overrides.clear()
         asyncio.run(eng.dispose())
+
+
+def test_contacts_get_patch_search_and_alias_normalization_update(tmp_path, monkeypatch):
+    eng, factory = asyncio.run(_setup_db(tmp_path, name="contacts_patch.db"))
+    monkeypatch.setattr(settings, "app_env", "test")
+    active = {"principal": AuthenticatedPrincipal(user_id=USER_A, device_id=DEVICE_A)}
+
+    async def _override_db():
+        async with factory() as session:
+            yield session
+
+    async def _override_principal():
+        return active["principal"]
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_current_principal] = _override_principal
+    try:
+        client = TestClient(app)
+
+        created = client.post(
+            "/api/v1/contacts",
+            json={
+                "alias": "Advisor",
+                "display_name": "Prof Hasan",
+                "phone_number": "+8801712345678",
+                "relationship_label": "faculty",
+            },
+        )
+        assert created.status_code == 201
+        cid = created.json()["contact_id"]
+
+        # GET single + search ?q=
+        fetched = client.get(f"/api/v1/contacts/{cid}")
+        assert fetched.status_code == 200
+        assert fetched.json()["display_name"] == "Prof Hasan"
+
+        search_hit = client.get("/api/v1/contacts?q=hasan")
+        assert [c["contact_id"] for c in search_hit.json()] == [cid]
+        assert client.get("/api/v1/contacts?q=nonexistent").json() == []
+
+        # PATCH alias + phone -> resolver must immediately resolve the new normalized alias
+        patched = client.patch(
+            f"/api/v1/contacts/{cid}",
+            json={"alias": "Thesis Supervisor", "phone_number": "+880 1799998888", "notes": "Room 402"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["alias"] == "Thesis Supervisor"
+        assert patched.json()["phone_number"] == "+8801799998888"
+        assert patched.json()["notes"] == "Room 402"
+
+        async def _resolve_new():
+            async with factory() as db:
+                return await ContactAliasResolver(db).resolve(
+                    principal=AuthenticatedPrincipal(user_id=USER_A),
+                    query="thesis supervisor",
+                )
+
+        res = asyncio.run(_resolve_new())
+        assert res.status == "resolved"
+        assert res.phone_number == "+8801799998888"
+
+        # Cross-user isolation on GET/PATCH
+        active["principal"] = AuthenticatedPrincipal(user_id=USER_B, device_id=DEVICE_B)
+        assert client.get(f"/api/v1/contacts/{cid}").status_code == 404
+        assert client.patch(f"/api/v1/contacts/{cid}", json={"alias": "Hijack"}).status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+        asyncio.run(eng.dispose())
