@@ -5,17 +5,17 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
-from app.core.security import verify_api_key
+from app.core.security import AuthenticatedPrincipal, get_current_principal
 
 router = APIRouter(
     prefix="/vision",
     tags=["vision"],
-    dependencies=[Depends(verify_api_key)],
+    dependencies=[Depends(get_current_principal)],
 )
 
 
 class VisionAnalyzeRequest(BaseModel):
-    image_base64: str = Field(..., min_length=10)
+    image_base64: str = Field(..., min_length=10, max_length=6_000_000)
     mime_type: str = "image/jpeg"
     prompt: str = "Describe what you see clearly and extract any important text or action items."
     language: str = "en_US"

@@ -1,12 +1,12 @@
 from fastapi import APIRouter, Depends
 
-from app.core.security import verify_api_key
+from app.core.security import AuthenticatedPrincipal, get_current_principal
 from app.execution.registry import tool_registry
 
 router = APIRouter(
     prefix="/tools",
     tags=["tools"],
-    dependencies=[Depends(verify_api_key)],
+    dependencies=[Depends(get_current_principal)],
 )
 
 

@@ -131,3 +131,27 @@ def test_cors_blocks_unlisted_origins_and_never_allows_wildcard():
     )
     assert allowed.headers.get("access-control-allow-origin") == "http://localhost:3000"
     assert allowed.headers.get("access-control-allow-credentials") != "true"
+
+
+def test_insecure_test_auth_flag_is_ignored_outside_test_env(monkeypatch):
+    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "allow_insecure_test_auth", True)
+    monkeypatch.setattr(settings, "nexus_api_key", "prod-secret-key")
+
+    client = TestClient(app)
+    resp = client.get("/api/v1/tools")
+    assert resp.status_code == 401
+
+
+def test_vision_rejects_oversized_base64_payload(monkeypatch):
+    monkeypatch.setattr(settings, "app_env", "test")
+    monkeypatch.setattr(settings, "nexus_api_key", "test-secret-key")
+
+    client = TestClient(app)
+    oversized = "A" * 6_000_001
+    resp = client.post(
+        "/api/v1/vision/analyze",
+        headers={"X-NEXUS-KEY": "test-secret-key"},
+        json={"image_base64": oversized, "prompt": "Describe this"},
+    )
+    assert resp.status_code == 422
