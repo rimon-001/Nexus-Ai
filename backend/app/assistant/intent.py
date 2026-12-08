@@ -109,7 +109,7 @@ _HYPOTHETICAL_RE = re.compile(
 _DEVICE_ACTION_RE = re.compile(
     r"(?:"
     r"\b(?:call|dial|ring)\s+(?:[A-Za-z0-9_+@.-]+)\b|"
-    r"\b(?:send\s+(?:an?\s+)?(?:sms|text|message)|sms\s+\w+|text\s+\w+|message\s+\w+)\b|"
+    r"\b(?:send\s+(?:an?\s+)?(?:sms|text|message)|(?:sms|text|message)\s+[A-Za-z0-9_+@.-]+)|"
     r"\bopen\s+(?:https?://\S+|the\s+url|website|link|browser)\b|"
     r"\bcall\s+(?:dao|koro|kro|din|de)\b|"
     r"\b(?:sms|message|msg|text)\s+(?:pathao|patao|koro|kro|dao|de)\b|"
