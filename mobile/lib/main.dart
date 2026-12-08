@@ -1168,3 +1168,66 @@ class _NexusDashboardState extends State<NexusDashboard> {
     );
   }
 }
+
+
+class VerificationBadge extends StatelessWidget {
+  final String status;
+
+  const VerificationBadge({super.key, required this.status});
+
+  @override
+  Widget build(BuildContext context) {
+    final normalized = status.toLowerCase();
+    late final String label;
+    late final Color color;
+
+    switch (normalized) {
+      case 'verified_completed':
+      case 'verified':
+        label = 'Verified';
+        color = Colors.green;
+        break;
+      case 'submitted':
+        label = 'Submitted';
+        color = Colors.blue;
+        break;
+      case 'partially_completed':
+        label = 'Partial';
+        color = Colors.orange;
+        break;
+      case 'awaiting_approval':
+        label = 'Needs Approval';
+        color = Colors.deepOrange;
+        break;
+      case 'awaiting_clarification':
+        label = 'Needs Clarification';
+        color = Colors.amber;
+        break;
+      case 'failed':
+        label = 'Failed';
+        color = Colors.red;
+        break;
+      default:
+        label = 'Unknown';
+        color = Colors.grey;
+        break;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withValues(alpha: 0.6)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}

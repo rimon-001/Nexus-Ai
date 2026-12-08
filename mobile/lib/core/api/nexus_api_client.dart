@@ -290,4 +290,27 @@ class NexusApiClient {
   Future<void> deleteContact(String id) async {
     await _send(() => client.delete(_uri('/contacts/$id'), headers: _headers()));
   }
+
+  Future<Map<String, dynamic>> sendAssistantTurn({
+    required String message,
+    String inputMode = 'text',
+    String? language,
+    String executionMode = 'supervised',
+    String? conversationId,
+  }) async {
+    final res = await _send(
+      () => client.post(
+        _uri('/api/v1/assistant/turn'),
+        headers: _headers(),
+        body: jsonEncode({
+          'message': message,
+          'input_mode': inputMode,
+          'execution_mode': executionMode,
+          if (language != null) 'language': language,
+          if (conversationId != null) 'conversation_id': conversationId,
+        }),
+      ),
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
 }

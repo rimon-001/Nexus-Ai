@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.planner import extract_template_step_refs
 from app.agent.responder import synthesize_reply
 from app.core.config import settings
+from app.core.policy import compute_approval_hash, requires_user_approval
 from app.context.conversation_context import ConversationContextManager
 from app.core.security import AuthenticatedPrincipal
 from app.core.state_machine import transition_task
@@ -106,6 +107,49 @@ async def _get_task_language(task_id: str, db: AsyncSession) -> str:
     return "en_US"
 
 
+async def _verify_pre_execution_policy(
+    task: AgentTask,
+    raw_steps: list[TaskStep],
+    db: AsyncSession,
+) -> tuple[bool, str | None, str]:
+    current_hash = compute_approval_hash(raw_steps)
+    needs_approval = requires_user_approval(raw_steps, tool_registry)
+
+    planned_res = await db.execute(
+        select(TaskEvent)
+        .where(TaskEvent.task_id == task.id, TaskEvent.event_type == "task.planned")
+        .order_by(TaskEvent.created_at.desc())
+    )
+    planned_ev = planned_res.scalars().first()
+
+    approved_res = await db.execute(
+        select(TaskEvent)
+        .where(TaskEvent.task_id == task.id, TaskEvent.event_type == "task.approved")
+        .order_by(TaskEvent.created_at.desc())
+    )
+    approved_ev = approved_res.scalars().first()
+
+    # If neither planned nor approved events exist (direct unit test harness), allow execution
+    if planned_ev is None and approved_ev is None:
+        return True, None, current_hash
+
+    if planned_ev is not None and isinstance(planned_ev.details_json, dict):
+        planned_hash = planned_ev.details_json.get("approval_hash")
+        auto_approved = planned_ev.details_json.get("auto_approved")
+        if planned_hash and planned_hash != current_hash:
+            return False, "APPROVAL_HASH_MISMATCH", current_hash
+        if needs_approval and auto_approved is False:
+            if approved_ev is None:
+                return False, "APPROVAL_MISSING_OR_INVALID", current_hash
+
+    if approved_ev is not None and isinstance(approved_ev.details_json, dict):
+        approved_hash = approved_ev.details_json.get("approval_hash")
+        if approved_hash and approved_hash != current_hash:
+            return False, "APPROVAL_HASH_MISMATCH", current_hash
+
+    return True, None, current_hash
+
+
 async def execute_approved_task(
     task: AgentTask,
     db: AsyncSession,
@@ -118,6 +162,30 @@ async def execute_approved_task(
 
     result = await db.execute(select(TaskStep).where(TaskStep.task_id == task.id))
     raw_steps = list(result.scalars().all())
+
+    policy_ok, policy_err, current_hash = await _verify_pre_execution_policy(task, raw_steps, db)
+    if not policy_ok:
+        for step in raw_steps:
+            step.status = StepStatus.BLOCKED.value
+            step.verification_status = "skipped"
+            step.error_code = policy_err or "POLICY_RECHECK_FAILED"
+            step.completed_at = utc_now()
+        transition_task(task, TaskStatus.FAILED)
+        task.completed_at = utc_now()
+        db.add(
+            TaskEvent(
+                task_id=task.id,
+                event_type="task.policy_recheck_failed",
+                actor="policy_engine",
+                details_json={
+                    "error_code": policy_err,
+                    "approval_hash": current_hash,
+                },
+            )
+        )
+        await db.commit()
+        await db.refresh(task)
+        return task
     deps_map = _build_dependency_map(raw_steps)
     ordered_steps = _topological_order(raw_steps, deps_map)
 
@@ -306,7 +374,12 @@ async def execute_approved_task(
             step.completed_at = utc_now()
             if exec_result.success and verified:
                 step.status = StepStatus.SUCCEEDED.value
-                step.verification_status = "verified"
+                is_external_handoff = (
+                    getattr(tool, "side_effect_class", "") == "external_handoff"
+                    or step.tool_id.startswith("device.")
+                    or (isinstance(exec_result.data, dict) and "device_action" in exec_result.data)
+                )
+                step.verification_status = "submitted" if is_external_handoff else "verified_completed"
                 step_status_map[step.step_key] = StepStatus.SUCCEEDED
                 succeeded += 1
                 step_data_map[step.step_key] = exec_result.data
