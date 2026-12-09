@@ -433,6 +433,21 @@ class AuditExecutionService:
             )
             if res.rowcount != 1:
                 await db.rollback()
+                refreshed = (
+                    await db.execute(
+                        select(AuditSession).execution_options(populate_existing=True).where(
+                            AuditSession.id == session_id,
+                            AuditSession.user_id == user_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if refreshed is None:
+                    raise ExecutionError("SESSION_NOT_FOUND", "Audit session not found for authenticated owner.")
+                if refreshed.status in _TERMINAL_SESSION_STATUSES:
+                    raise ExecutionError(
+                        "SESSION_ALREADY_TERMINAL",
+                        f"Cannot cancel audit session already in terminal status '{refreshed.status}'.",
+                    )
                 raise ExecutionError("SESSION_STATE_CONFLICT", "Audit session state changed concurrently.")
             await db.commit()
         else:
@@ -453,6 +468,27 @@ class AuditExecutionService:
                 await db.commit()
             else:
                 await db.rollback()
+                refreshed = (
+                    await db.execute(
+                        select(AuditSession).execution_options(populate_existing=True).where(
+                            AuditSession.id == session_id,
+                            AuditSession.user_id == user_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if refreshed is None:
+                    raise ExecutionError("SESSION_NOT_FOUND", "Audit session not found for authenticated owner.")
+                if refreshed.status in _TERMINAL_SESSION_STATUSES:
+                    raise ExecutionError(
+                        "SESSION_ALREADY_TERMINAL",
+                        f"Cannot cancel audit session already in terminal status '{refreshed.status}'.",
+                    )
+                if (
+                    refreshed.status == AuditSessionStatus.RUNNING.value
+                    and refreshed.cancel_requested_at is not None
+                ):
+                    return refreshed
+                raise ExecutionError("SESSION_STATE_CONFLICT", "Audit session state changed concurrently.")
 
         return (
             await db.execute(
@@ -595,6 +631,70 @@ class AuditExecutionService:
             )
         ).scalar_one()
 
+    @staticmethod
+    def _validate_active_worker_lease(session: AuditSession, *, worker_id: str, now: datetime) -> None:
+        """Fail closed if session is not running, owned by worker_id, and under an unexpired lease."""
+        if (
+            session.status != AuditSessionStatus.RUNNING.value
+            or session.worker_id != worker_id
+            or session.lease_expires_at is None
+            or _as_utc(session.lease_expires_at) <= now
+        ):
+            raise ExecutionError(
+                "STALE_WORKER_CONFLICT",
+                "Cannot execute audit session: session is not running under a valid lease for this worker.",
+            )
+
+    async def _finalize_failure_or_cancel(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: str,
+        session_id: str,
+        worker_id: str,
+        error_code: str,
+    ) -> AuditSession | None:
+        """Mark session failed under worker fencing; finalize cancelled if a valid-lease cancel won."""
+        try:
+            await self._persistence.mark_session_failed(
+                db,
+                session_id=session_id,
+                user_id=user_id,
+                error_code=error_code,
+                expected_worker_id=worker_id,
+            )
+            return None
+        except PersistenceError as exc:
+            if exc.code != "STALE_WORKER_CONFLICT":
+                raise
+            refreshed = (
+                await db.execute(
+                    select(AuditSession).execution_options(populate_existing=True).where(
+                        AuditSession.id == session_id,
+                        AuditSession.user_id == user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            now = _utc_now()
+            if (
+                refreshed is not None
+                and refreshed.status == AuditSessionStatus.RUNNING.value
+                and refreshed.worker_id == worker_id
+                and refreshed.lease_expires_at is not None
+                and _as_utc(refreshed.lease_expires_at) > now
+                and refreshed.cancel_requested_at is not None
+            ):
+                return await self.finalize_cancelled(
+                    db,
+                    user_id=user_id,
+                    session_id=session_id,
+                    expected_worker_id=worker_id,
+                )
+            raise ExecutionError(
+                "STALE_WORKER_CONFLICT",
+                "Cannot mark audit session failed: worker lease expired, cancelled, or session superseded.",
+            ) from None
+
     async def execute_claimed_session(
         self,
         db: AsyncSession,
@@ -620,6 +720,13 @@ class AuditExecutionService:
         if session is None:
             raise ExecutionError("SESSION_NOT_FOUND", "Audit session not found for authenticated owner.")
 
+        # Pre-execution worker and lease fencing BEFORE loading project or accessing repository
+        self._validate_active_worker_lease(session, worker_id=worker_id, now=_utc_now())
+        if session.cancel_requested_at is not None:
+            return await self.finalize_cancelled(
+                db, user_id=user_id, session_id=session_id, expected_worker_id=worker_id
+            )
+
         project = (
             await db.execute(
                 select(EngineeringProject).where(
@@ -636,16 +743,29 @@ class AuditExecutionService:
         if project.access_mode != AccessMode.LOCAL_FS.value:
             raise ExecutionError("UNSUPPORTED_ACCESS_MODE", "Only local_fs repository access mode is permitted.")
 
-        if session.cancel_requested_at is not None:
-            return await self.finalize_cancelled(
-                db, user_id=user_id, session_id=session_id, expected_worker_id=worker_id
-            )
-
         selected_agents = list(session.selected_agents_json or [])
         budget = AuditBudgetConfig.model_validate(session.audit_config_json or {})
         root_path = project.root_path
         excluded_globs = list(project.excluded_globs_json or [])
         project_id = project.id
+
+        # Re-check worker lease & cancellation immediately prior to launching worker thread
+        prelaunch = (
+            await db.execute(
+                select(AuditSession).execution_options(populate_existing=True).where(
+                    AuditSession.id == session_id,
+                    AuditSession.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if prelaunch is None:
+            await db.rollback()
+            raise ExecutionError("SESSION_NOT_FOUND", "Audit session not found for authenticated owner.")
+        self._validate_active_worker_lease(prelaunch, worker_id=worker_id, now=_utc_now())
+        if prelaunch.cancel_requested_at is not None:
+            return await self.finalize_cancelled(
+                db, user_id=user_id, session_id=session_id, expected_worker_id=worker_id
+            )
 
         # End read transaction before offloading filesystem/agent work
         await db.rollback()
@@ -672,7 +792,6 @@ class AuditExecutionService:
                 )
             except ExecutionError as exc:
                 if exc.code == "STALE_WORKER_CONFLICT":
-                    # Check if a concurrent cancellation request won the race while lease is still valid
                     refreshed = (
                         await db.execute(
                             select(AuditSession).execution_options(populate_existing=True).where(
@@ -681,9 +800,13 @@ class AuditExecutionService:
                             )
                         )
                     ).scalar_one_or_none()
+                    now = _utc_now()
                     if (
                         refreshed is not None
                         and refreshed.status == AuditSessionStatus.RUNNING.value
+                        and refreshed.worker_id == worker_id
+                        and refreshed.lease_expires_at is not None
+                        and _as_utc(refreshed.lease_expires_at) > now
                         and refreshed.cancel_requested_at is not None
                     ):
                         return await self.finalize_cancelled(
@@ -696,23 +819,27 @@ class AuditExecutionService:
         except (RepoAccessError, SnapshotConsistencyError) as exc:
             token.set()
             err_code = getattr(exc, "code", "REPO_ACCESS_ERROR")
-            await self._persistence.mark_session_failed(
+            cancelled = await self._finalize_failure_or_cancel(
                 db,
-                session_id=session_id,
                 user_id=user_id,
+                session_id=session_id,
+                worker_id=worker_id,
                 error_code=err_code,
-                expected_worker_id=worker_id,
             )
+            if cancelled is not None:
+                return cancelled
             raise ExecutionError(err_code, "Repository snapshot or access failed during audit execution.") from None
         except Exception:
             token.set()
-            await self._persistence.mark_session_failed(
+            cancelled = await self._finalize_failure_or_cancel(
                 db,
-                session_id=session_id,
                 user_id=user_id,
+                session_id=session_id,
+                worker_id=worker_id,
                 error_code="EXECUTION_FAILED",
-                expected_worker_id=worker_id,
             )
+            if cancelled is not None:
+                return cancelled
             raise ExecutionError("EXECUTION_FAILED", "Unexpected error during audit execution.") from None
 
         # Pre-persistence cancellation checkpoint
@@ -730,13 +857,15 @@ class AuditExecutionService:
             )
 
         if not snapshot_id:
-            await self._persistence.mark_session_failed(
+            cancelled = await self._finalize_failure_or_cancel(
                 db,
-                session_id=session_id,
                 user_id=user_id,
+                session_id=session_id,
+                worker_id=worker_id,
                 error_code="MISSING_SNAPSHOT_ID",
-                expected_worker_id=worker_id,
             )
+            if cancelled is not None:
+                return cancelled
             raise ExecutionError("MISSING_SNAPSHOT_ID", "Audit execution did not produce a snapshot identity.")
 
         try:
