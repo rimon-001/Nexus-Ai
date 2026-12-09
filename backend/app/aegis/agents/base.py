@@ -4,7 +4,7 @@ import fnmatch
 import hashlib
 import re
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, Protocol, runtime_checkable
+from typing import Any, Literal, Mapping, Protocol, get_args, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
@@ -36,8 +36,48 @@ PARTIAL_BUDGET_DIAGNOSTIC_CODES: frozenset[str] = frozenset(
 )
 
 
-def _sanitize_error_text(raw_text: str) -> str:
-    """Redact or replace validation error text so raw secrets can never escape."""
+UNKNOWN_FIELD_PLACEHOLDER = "<unknown_field>"
+
+_STATIC_ERROR_MESSAGES: dict[str, str] = {
+    "extra_forbidden": "Extra inputs are not permitted.",
+    "json_invalid": "Invalid JSON payload.",
+    "missing": "Field required.",
+    "int_parsing": "Input should be a valid integer.",
+    "float_parsing": "Input should be a valid number.",
+    "string_type": "Input should be a valid string.",
+    "greater_than_equal": "Input value is below the allowed minimum.",
+    "less_than_equal": "Input value exceeds the allowed maximum.",
+    "literal_error": "Input is not an allowed literal value.",
+    "enum": "Input is not an allowed enum value.",
+    "model_type": "Input should be a valid model instance.",
+    "list_type": "Input should be a valid list.",
+}
+
+
+def _collect_known_fields(model_cls: type[BaseModel], _seen: set[type[BaseModel]] | None = None) -> frozenset[str]:
+    """Recursively collect legitimate schema field names from model_cls and nested BaseModel types."""
+    seen = _seen if _seen is not None else set()
+    if model_cls in seen:
+        return frozenset()
+    seen.add(model_cls)
+    names: set[str] = set(model_cls.model_fields.keys())
+
+    def _walk_annotation(ann: Any) -> None:
+        if isinstance(ann, type) and issubclass(ann, BaseModel):
+            names.update(_collect_known_fields(ann, seen))
+            return
+        for arg in get_args(ann):
+            _walk_annotation(arg)
+
+    for field_info in model_cls.model_fields.values():
+        _walk_annotation(field_info.annotation)
+    return frozenset(names)
+
+
+def _sanitize_error_text(err_type: str, raw_text: str) -> str:
+    """Return a static or fail-closed sanitized validation message that cannot echo untrusted input."""
+    if err_type in _STATIC_ERROR_MESSAGES:
+        return _STATIC_ERROR_MESSAGES[err_type]
     if "Secret redaction failed" in raw_text:
         return "Secret redaction failed; raw content withheld."
     try:
@@ -53,18 +93,23 @@ def _sanitize_validation_error(
     *,
     known_fields: frozenset[str],
 ) -> ValidationError:
-    """Rebuild ValidationError without raw input values in str(), .errors(), or .json()."""
+    """Rebuild ValidationError without raw inputs or arbitrary unknown field names.
+
+    Any location segment that is not an integer index or a legitimate known schema field
+    name is unconditionally replaced with UNKNOWN_FIELD_PLACEHOLDER ("<unknown_field>").
+    """
     line_errors: list[InitErrorDetails] = []
     for err in exc.errors(include_url=False, include_context=False, include_input=False):
         err_type = str(err.get("type") or "value_error")
         loc = err.get("loc") or ()
         safe_loc = tuple(
             item
-            if (isinstance(item, int) or (isinstance(item, str) and item in known_fields))
-            else _sanitize_error_text(str(item))
+            if (isinstance(item, int) and not isinstance(item, bool))
+            or (isinstance(item, str) and item in known_fields)
+            else UNKNOWN_FIELD_PLACEHOLDER
             for item in loc
         )
-        safe_msg = _sanitize_error_text(str(err.get("msg") or "Validation failed."))
+        safe_msg = _sanitize_error_text(err_type, str(err.get("msg") or "Validation failed."))
         line_errors.append(
             InitErrorDetails(
                 type=PydanticCustomError(err_type, "{message}", {"message": safe_msg}),
@@ -80,7 +125,7 @@ def _sanitize_validation_error(
 
 
 class _SafeRedactedModel(BaseModel):
-    """Base Pydantic model whose ValidationError never leaks raw input in str(), .errors(), or .json()."""
+    """Base Pydantic model whose ValidationError never leaks raw input or unknown field names."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -91,7 +136,7 @@ class _SafeRedactedModel(BaseModel):
             raise _sanitize_validation_error(
                 type(self).__name__,
                 exc,
-                known_fields=frozenset(type(self).model_fields.keys()),
+                known_fields=_collect_known_fields(type(self)),
             ) from None
 
     @classmethod
@@ -102,7 +147,7 @@ class _SafeRedactedModel(BaseModel):
             raise _sanitize_validation_error(
                 cls.__name__,
                 exc,
-                known_fields=frozenset(cls.model_fields.keys()),
+                known_fields=_collect_known_fields(cls),
             ) from None
 
     @classmethod
@@ -113,7 +158,18 @@ class _SafeRedactedModel(BaseModel):
             raise _sanitize_validation_error(
                 cls.__name__,
                 exc,
-                known_fields=frozenset(cls.model_fields.keys()),
+                known_fields=_collect_known_fields(cls),
+            ) from None
+
+    @classmethod
+    def model_validate_strings(cls, obj: Any, **kwargs: Any):  # type: ignore[override]
+        try:
+            return super().model_validate_strings(obj, **kwargs)
+        except ValidationError as exc:
+            raise _sanitize_validation_error(
+                cls.__name__,
+                exc,
+                known_fields=_collect_known_fields(cls),
             ) from None
 
 

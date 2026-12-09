@@ -776,3 +776,160 @@ def test_rev2_04_snapshot_drift_limitation_documented():
     assert "same-size in-place" in doc.lower()
     assert "does not claim atomic working-tree snapshot" in doc.lower()
     assert "automated patching" in doc.lower()
+
+
+# ---------------------------------------------------------------------------
+# REV3-01 & REV3-02 Remediation Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_rev3_01_unknown_field_names_never_leak_secrets(caplog):
+    import json
+    import logging
+    import traceback
+
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    logger = logging.getLogger("nexus.aegis.rev3_01_test")
+
+    def _assert_sanitized(exc: ValidationError, forbidden_tokens: list[str]) -> None:
+        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        caplog.clear()
+        logger.error("validation failure: %s | errors=%s", exc, exc.errors())
+        representations = [
+            str(exc),
+            repr(exc),
+            str(exc.errors()),
+            exc.json(),
+            tb,
+            caplog.text,
+        ]
+        for token in forbidden_tokens:
+            for rep in representations:
+                assert token not in rep
+        assert exc.__cause__ is None
+        assert any("<unknown_field>" in err["loc"] for err in exc.errors())
+
+    base_finding = {
+        "rule_id": "AEGIS-REV3-001",
+        "rule_version": "1.0.0",
+        "agent_id": "security_auditor",
+        "classification": "informational",
+        "severity": "low",
+        "confidence": 0.5,
+        "title": "Safe title",
+        "description": "Safe desc",
+        "evidence": "Safe evidence",
+        "source_path": "app/main.py",
+        "source_revision": "abc1234@snap:0123456789abcdef",
+        "suggested_fix": "Safe fix",
+    }
+
+    # 1. Unknown top-level JSON key (exact reviewer adversarial case + punctuation/underscore edge cases)
+    edge_keys = [
+        f"extra_{secret}",
+        f"__{secret}__",
+        f"foo.{secret}!bar",
+        f"key-{secret}:1",
+    ]
+    for bad_key in edge_keys:
+        payload = dict(base_finding)
+        payload[bad_key] = secret
+        with pytest.raises(ValidationError) as exc_info:
+            FindingCandidate.model_validate_json(json.dumps(payload))
+        _assert_sanitized(exc_info.value, [secret, bad_key])
+
+    # 2. Unknown dictionary keys via direct __init__ and model_validate + multiple unknown keys
+    multi_payload = dict(base_finding)
+    multi_payload[f"extra_one_{secret}"] = "v1"
+    multi_payload[f"extra_two.{secret}"] = "v2"
+    with pytest.raises(ValidationError) as exc_dict:
+        FindingCandidate.model_validate(multi_payload)
+    _assert_sanitized(exc_dict.value, [secret, f"extra_one_{secret}", f"extra_two.{secret}"])
+
+    with pytest.raises(ValidationError) as exc_init:
+        FindingCandidate(**multi_payload)  # type: ignore[arg-type]
+    _assert_sanitized(exc_init.value, [secret, f"extra_one_{secret}", f"extra_two.{secret}"])
+
+    # 3. Unknown nested JSON keys inside AgentRunResult.findings[0] and diagnostics[0]
+    nested_key = f"nested_{secret}_key"
+    nested_diag_key = f"diag.{secret}!"
+    nested_payload = {
+        "agent_id": "security_auditor",
+        "status": "completed",
+        "source_revision": "abc1234@snap:0123456789abcdef",
+        "findings": [{**base_finding, nested_key: secret}],
+        "diagnostics": [{"code": "TEST_CODE", "message": "ok", nested_diag_key: secret}],
+    }
+    with pytest.raises(ValidationError) as exc_nested:
+        AgentRunResult.model_validate_json(json.dumps(nested_payload))
+    _assert_sanitized(exc_nested.value, [secret, nested_key, nested_diag_key])
+    # Legitimate outer schema field names and integer indices are preserved
+    locs = [err["loc"] for err in exc_nested.value.errors()]
+    assert ("findings", 0, "<unknown_field>") in locs
+    assert ("diagnostics", 0, "<unknown_field>") in locs
+
+
+def test_rev3_02_model_validate_strings_uses_safe_validation_boundary(caplog):
+    import logging
+    import traceback
+
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    logger = logging.getLogger("nexus.aegis.rev3_02_test")
+
+    def _assert_sanitized(exc: ValidationError, forbidden: list[str]) -> None:
+        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        caplog.clear()
+        logger.error("model_validate_strings failure: %s | %s", exc, exc.errors())
+        for tok in forbidden:
+            assert tok not in str(exc)
+            assert tok not in repr(exc)
+            assert tok not in str(exc.errors())
+            assert tok not in exc.json()
+            assert tok not in tb
+            assert tok not in caplog.text
+        assert exc.__cause__ is None
+
+    base_strings = {
+        "rule_id": "AEGIS-REV3-002",
+        "rule_version": "1.0.0",
+        "agent_id": "security_auditor",
+        "classification": "informational",
+        "severity": "low",
+        "confidence": "0.5",
+        "title": "Safe title",
+        "description": "Safe desc",
+        "evidence": "Safe evidence",
+        "source_path": "app/main.py",
+        "source_revision": "abc1234@snap:0123456789abcdef",
+        "suggested_fix": "Safe fix",
+    }
+
+    # 1. Invalid identifier containing secret
+    with pytest.raises(ValidationError) as exc_id:
+        FindingCandidate.model_validate_strings({**base_strings, "rule_id": f"bad {secret}"})
+    _assert_sanitized(exc_id.value, [secret])
+
+    # 2. Invalid numeric value
+    with pytest.raises(ValidationError) as exc_num:
+        FindingCandidate.model_validate_strings({**base_strings, "confidence": f"not_a_float_{secret}"})
+    _assert_sanitized(exc_num.value, [secret])
+
+    # 3. Extra field containing secret in key and value
+    extra_key = f"extra_{secret}"
+    with pytest.raises(ValidationError) as exc_extra:
+        FindingCandidate.model_validate_strings({**base_strings, extra_key: secret})
+    _assert_sanitized(exc_extra.value, [secret, extra_key])
+    assert any("<unknown_field>" in err["loc"] for err in exc_extra.value.errors())
+
+    # 4. Nested validation failure via AgentRunResult.model_validate_strings
+    nested_extra = f"nested_{secret}"
+    with pytest.raises(ValidationError) as exc_nested:
+        AgentRunResult.model_validate_strings(
+            {
+                "agent_id": "security_auditor",
+                "status": "completed",
+                "source_revision": "abc1234@snap:0123456789abcdef",
+                "findings": [{**base_strings, "confidence": "99.9", nested_extra: secret}],
+                "diagnostics": [{"code": "bad-code", "message": f"Secret {secret}"}],
+            }
+        )
+    _assert_sanitized(exc_nested.value, [secret, nested_extra])
