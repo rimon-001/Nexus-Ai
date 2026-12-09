@@ -1,10 +1,13 @@
-"""Core read-only repository view, strict FindingCandidate schema, and ReadOnlyAgent protocol."""
+"""Core immutable snapshot, bounded ReadOnlyRepoView, strict FindingCandidate, and ReadOnlyAgent protocol."""
 from dataclasses import dataclass
 import fnmatch
-from typing import Literal, Protocol, runtime_checkable
+import hashlib
+import re
+from types import MappingProxyType
+from typing import Literal, Mapping, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.aegis.redactor import secret_redactor
+from app.aegis.redactor import RedactionError, secret_redactor
 from app.aegis.repo_access import RepoAccessError, RepoAccessProvider, RepoFileEntry
 from app.schemas.aegis import (
     FindingClassification,
@@ -13,10 +16,27 @@ from app.schemas.aegis import (
 )
 
 EVIDENCE_MAX_CHARS = 500
+TITLE_MAX_CHARS = 240
+DESCRIPTION_MAX_CHARS = 2000
+SUGGESTED_FIX_MAX_CHARS = 2000
+
+_RULE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
+_AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_RULE_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,2}(?:[A-Za-z0-9.\-]*)?$")
+_DIAG_CODE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
+
+
+class SnapshotConsistencyError(RuntimeError):
+    """Raised when repository state changes during snapshot capture and consistency cannot be established."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
 class RepoViewBudget:
+    max_files_listed: int = 500
     max_files_read: int = 250
     max_total_bytes_read: int = 4_194_304  # 4 MB per agent
     allowed_globs: tuple[str, ...] = ()
@@ -27,12 +47,171 @@ class RepoViewStats:
     files_listed: int
     files_read: int
     bytes_read: int
+    listing_truncated: bool = False
+
+
+class ImmutableRepoSnapshot:
+    """Frozen in-memory repository snapshot captured once through RepoAccessProvider.
+
+    Provides:
+    - Content-bound snapshot identity (<base_revision>@snap:<digest>) rather than equating
+      Git HEAD with an immutable working tree.
+    - Detection of concurrent revision, tree-manifest, or file-size mutations during capture
+      (fail-closed via SnapshotConsistencyError).
+    - Full isolation between agents in a run so one agent's reads never exhaust another
+      agent's provider-level byte counter.
+
+    Limitation: because v0.6.1 RepoAccessProvider exposes list_files(), read_file(), and
+    get_source_revision() without atomic OS-level snapshots or file inodes/mtimes, a
+    same-size in-place edit occurring after a file is read and before capture finishes
+    cannot be detected without re-reading every file.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_revision: str,
+        snapshot_revision: str,
+        entries: tuple[RepoFileEntry, ...],
+        files: Mapping[str, str],
+        capture_errors: Mapping[str, tuple[str, str]],
+    ) -> None:
+        self._base_revision = base_revision
+        self._snapshot_revision = snapshot_revision
+        self._entries = entries
+        self._files = MappingProxyType(dict(files))
+        self._capture_errors = MappingProxyType(dict(capture_errors))
+
+    @property
+    def base_revision(self) -> str:
+        return self._base_revision
+
+    @property
+    def snapshot_revision(self) -> str:
+        return self._snapshot_revision
+
+    @property
+    def manifest(self) -> tuple[tuple[str, int], ...]:
+        return tuple((e.relative_path, e.size_bytes) for e in self._entries)
+
+    @classmethod
+    def capture(cls, provider: RepoAccessProvider) -> "ImmutableRepoSnapshot":
+        if isinstance(provider, ImmutableRepoSnapshot):
+            return provider
+
+        rev_before = provider.get_source_revision()
+        entries_before = tuple(sorted(provider.list_files(), key=lambda e: e.relative_path))
+        manifest_before = tuple((e.relative_path, e.size_bytes) for e in entries_before)
+
+        files: dict[str, str] = {}
+        capture_errors: dict[str, tuple[str, str]] = {}
+        hasher = hashlib.sha256()
+        hasher.update(f"rev:{rev_before}\n".encode("utf-8"))
+
+        for entry in entries_before:
+            try:
+                content = provider.read_file(entry.relative_path)
+            except RepoAccessError as exc:
+                capture_errors[entry.relative_path] = (exc.code, str(exc))
+                hasher.update(f"err:{entry.relative_path}:{exc.code}\n".encode("utf-8"))
+                continue
+
+            encoded = content.encode("utf-8")
+            # Detect mid-capture file resize between list_files() and read_file()
+            if "\ufffd" not in content and len(encoded) != entry.size_bytes:
+                raise SnapshotConsistencyError(
+                    "SNAPSHOT_CONTENT_CHANGED",
+                    f"File size changed during snapshot capture: {entry.relative_path}",
+                )
+            files[entry.relative_path] = content
+            file_digest = hashlib.sha256(encoded).hexdigest()
+            hasher.update(f"file:{entry.relative_path}:{len(encoded)}:{file_digest}\n".encode("utf-8"))
+
+        rev_after = provider.get_source_revision()
+        if rev_after != rev_before:
+            raise SnapshotConsistencyError(
+                "SNAPSHOT_REVISION_CHANGED",
+                "Repository revision changed during snapshot capture.",
+            )
+
+        entries_after = tuple(sorted(provider.list_files(), key=lambda e: e.relative_path))
+        manifest_after = tuple((e.relative_path, e.size_bytes) for e in entries_after)
+        if manifest_after != manifest_before:
+            raise SnapshotConsistencyError(
+                "SNAPSHOT_TREE_CHANGED",
+                "Repository file listing or sizes changed during snapshot capture.",
+            )
+
+        digest = hasher.hexdigest()[:16]
+        base_trimmed = rev_before[:96]
+        snapshot_revision = f"{base_trimmed}@snap:{digest}"
+        return cls(
+            base_revision=rev_before,
+            snapshot_revision=snapshot_revision,
+            entries=entries_before,
+            files=files,
+            capture_errors=capture_errors,
+        )
+
+    def has_drifted_from(self, provider: RepoAccessProvider) -> bool:
+        """Check whether the underlying provider's revision or manifest changed since capture."""
+        if isinstance(provider, ImmutableRepoSnapshot):
+            return provider.snapshot_revision != self._snapshot_revision
+        try:
+            if provider.get_source_revision() != self._base_revision:
+                return True
+            current_manifest = tuple(
+                (e.relative_path, e.size_bytes)
+                for e in sorted(provider.list_files(), key=lambda e: e.relative_path)
+            )
+            return current_manifest != self.manifest
+        except Exception:
+            return True
+
+    def list_files(self) -> list[RepoFileEntry]:
+        return list(self._entries)
+
+    def read_file(self, relative_path: str) -> str:
+        if relative_path in self._capture_errors:
+            code, msg = self._capture_errors[relative_path]
+            raise RepoAccessError(code, msg)
+        if relative_path not in self._files:
+            raise RepoAccessError("FILE_NOT_FOUND", f"File not present in repository snapshot: {relative_path}")
+        return self._files[relative_path]
+
+    def get_source_revision(self) -> str:
+        return self._snapshot_revision
+
+
+def validate_safe_relative_path(relative_path: str) -> str:
+    """Independently enforce safe repository-relative path rules at the ReadOnlyRepoView boundary."""
+    if not isinstance(relative_path, str) or not relative_path:
+        raise RepoAccessError("INVALID_PATH", "Relative path must be a non-empty string.")
+    try:
+        relative_path.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise RepoAccessError("INVALID_PATH_ENCODING", "Path contains invalid Unicode encoding.") from exc
+
+    if "\x00" in relative_path or any(ord(ch) < 32 for ch in relative_path):
+        raise RepoAccessError("INVALID_PATH_ENCODING", "Path contains control or NUL characters.")
+    if relative_path.startswith(("/", "\\")):
+        raise RepoAccessError("ABSOLUTE_PATH_DENIED", "Absolute paths are not allowed.")
+    if "\\" in relative_path:
+        raise RepoAccessError("PATH_ESCAPE_DENIED", "Backslashes are not permitted in repository-relative paths.")
+
+    parts = relative_path.split("/")
+    if ":" in parts[0]:
+        raise RepoAccessError("ABSOLUTE_PATH_DENIED", "Drive-qualified paths are not allowed.")
+    if any(part in ("", ".", "..") for part in parts):
+        raise RepoAccessError("PATH_ESCAPE_DENIED", "Empty, '.', and '..' path segments are not allowed.")
+    return "/".join(parts)
 
 
 class ReadOnlyRepoView:
     """Bounded, read-only proxy wrapping RepoAccessProvider for a single specialist agent.
 
     Never exposes root_path, raw Path objects, write operations, shell APIs, or DB access.
+    Tracks all successfully inspected files and line counts for framework provenance checks.
     """
 
     def __init__(
@@ -46,12 +225,23 @@ class ReadOnlyRepoView:
         self._budget = budget or RepoViewBudget()
         self._source_revision = source_revision or provider.get_source_revision()
         self._listed_entries: list[RepoFileEntry] | None = None
+        self._known_sizes: dict[str, int] = {}
+        self._listing_truncated = False
         self._files_read = 0
         self._bytes_read = 0
+        self._inspected_line_counts: dict[str, int] = {}
 
     @property
     def source_revision(self) -> str:
         return self._source_revision
+
+    @property
+    def listing_truncated(self) -> bool:
+        return self._listing_truncated
+
+    @property
+    def budget(self) -> RepoViewBudget:
+        return self._budget
 
     @property
     def stats(self) -> RepoViewStats:
@@ -59,7 +249,14 @@ class ReadOnlyRepoView:
             files_listed=len(self._listed_entries) if self._listed_entries is not None else 0,
             files_read=self._files_read,
             bytes_read=self._bytes_read,
+            listing_truncated=self._listing_truncated,
         )
+
+    def was_file_read(self, relative_path: str) -> bool:
+        return relative_path in self._inspected_line_counts
+
+    def get_inspected_line_count(self, relative_path: str) -> int | None:
+        return self._inspected_line_counts.get(relative_path)
 
     def _matches_scope(self, rel_path: str) -> bool:
         if not self._budget.allowed_globs:
@@ -70,34 +267,63 @@ class ReadOnlyRepoView:
             for pat in self._budget.allowed_globs
         )
 
+    def _ensure_listing(self) -> None:
+        if self._listed_entries is not None:
+            return
+        raw = self._provider.list_files()
+        sorted_raw = sorted(raw, key=lambda e: e.relative_path)
+        capped: list[RepoFileEntry] = []
+        truncated = False
+        for entry in sorted_raw:
+            if not self._matches_scope(entry.relative_path):
+                continue
+            self._known_sizes[entry.relative_path] = entry.size_bytes
+            if len(capped) < self._budget.max_files_listed:
+                capped.append(entry)
+            else:
+                truncated = True
+                break
+        self._listed_entries = capped
+        self._listing_truncated = truncated
+
     def list_files(self) -> list[RepoFileEntry]:
-        if self._listed_entries is None:
-            raw = self._provider.list_files()
-            filtered = [e for e in raw if self._matches_scope(e.relative_path)]
-            filtered.sort(key=lambda e: e.relative_path)
-            self._listed_entries = filtered
-        return list(self._listed_entries)
+        self._ensure_listing()
+        return list(self._listed_entries or [])
 
     def read_file(self, relative_path: str) -> str:
-        if (
-            not relative_path
-            or relative_path.startswith(("/", "\\"))
-            or ".." in relative_path.replace("\\", "/").split("/")
-        ):
-            raise RepoAccessError("PATH_ESCAPE_DENIED", "Invalid or escaping path requested from ReadOnlyRepoView.")
-        if not self._matches_scope(relative_path):
-            raise RepoAccessError("SCOPE_DENIED", f"File is outside this agent's allowed scope: {relative_path}")
+        clean_path = validate_safe_relative_path(relative_path)
+        if not self._matches_scope(clean_path):
+            raise RepoAccessError("SCOPE_DENIED", f"File is outside this agent's allowed scope: {clean_path}")
         if self._files_read >= self._budget.max_files_read:
             raise RepoAccessError("AGENT_FILE_BUDGET_EXCEEDED", "Agent per-run file read limit exceeded.")
 
-        content = self._provider.read_file(relative_path)
+        # Pre-read size check using known listing metadata before invoking provider
+        self._ensure_listing()
+        known_size = self._known_sizes.get(clean_path)
+        if known_size is not None and self._bytes_read + known_size > self._budget.max_total_bytes_read:
+            raise RepoAccessError("AGENT_BYTE_BUDGET_EXCEEDED", "Agent per-run byte read limit exceeded.")
+
+        content = self._provider.read_file(clean_path)
         encoded_size = len(content.encode("utf-8"))
         if self._bytes_read + encoded_size > self._budget.max_total_bytes_read:
             raise RepoAccessError("AGENT_BYTE_BUDGET_EXCEEDED", "Agent per-run byte read limit exceeded.")
 
         self._files_read += 1
         self._bytes_read += encoded_size
+        self._inspected_line_counts[clean_path] = max(1, len(content.splitlines()))
         return content
+
+
+def _redact_required_field(value: str, *, max_length: int, field_name: str) -> str:
+    try:
+        redacted = secret_redactor.redact(value.strip(), max_length=max_length)
+    except RedactionError:
+        raise ValueError(f"Secret redaction failed for {field_name}; raw content withheld.") from None
+    except Exception:
+        raise ValueError(f"Secret redaction failed for {field_name}; raw content withheld.") from None
+    if not redacted.text:
+        raise ValueError(f"{field_name} must be non-empty.")
+    return redacted.text
 
 
 class FindingCandidate(BaseModel):
@@ -112,30 +338,63 @@ class FindingCandidate(BaseModel):
     verification_status: FindingVerificationStatus = FindingVerificationStatus.DETERMINISTIC_VERIFIED
     severity: FindingSeverity
     confidence: float = Field(ge=0.0, le=1.0)
-    title: str = Field(min_length=1, max_length=240)
-    description: str = Field(min_length=1, max_length=2000)
+    title: str = Field(min_length=1, max_length=TITLE_MAX_CHARS)
+    description: str = Field(min_length=1, max_length=DESCRIPTION_MAX_CHARS)
     evidence: str = Field(min_length=1, max_length=EVIDENCE_MAX_CHARS)
     source_path: str = Field(min_length=1, max_length=1024)
     line_start: int | None = Field(default=None, ge=1)
     line_end: int | None = Field(default=None, ge=1)
     source_revision: str = Field(min_length=1, max_length=128)
-    suggested_fix: str = Field(min_length=1, max_length=2000)
+    suggested_fix: str = Field(min_length=1, max_length=SUGGESTED_FIX_MAX_CHARS)
+
+    @field_validator("rule_id")
+    @classmethod
+    def _validate_rule_id(cls, value: str) -> str:
+        if not _RULE_ID_RE.match(value):
+            raise ValueError("rule_id contains invalid characters.")
+        return value
+
+    @field_validator("agent_id")
+    @classmethod
+    def _validate_agent_id(cls, value: str) -> str:
+        if not _AGENT_ID_RE.match(value):
+            raise ValueError("agent_id contains invalid characters.")
+        return value
+
+    @field_validator("rule_version")
+    @classmethod
+    def _validate_rule_version(cls, value: str) -> str:
+        if not _RULE_VERSION_RE.match(value):
+            raise ValueError("rule_version must follow semver format (e.g. 1.0.0).")
+        return value
 
     @field_validator("source_path")
     @classmethod
     def _validate_relative_source_path(cls, value: str) -> str:
-        norm = value.replace("\\", "/").strip()
-        if not norm or norm.startswith("/") or ".." in norm.split("/"):
-            raise ValueError("source_path must be a safe repository-relative path.")
-        return norm
+        try:
+            return validate_safe_relative_path(value.strip())
+        except RepoAccessError as exc:
+            raise ValueError(str(exc)) from None
+
+    @field_validator("title")
+    @classmethod
+    def _redact_title(cls, value: str) -> str:
+        return _redact_required_field(value, max_length=TITLE_MAX_CHARS, field_name="title")
+
+    @field_validator("description")
+    @classmethod
+    def _redact_description(cls, value: str) -> str:
+        return _redact_required_field(value, max_length=DESCRIPTION_MAX_CHARS, field_name="description")
 
     @field_validator("evidence")
     @classmethod
-    def _redact_and_bound_evidence(cls, value: str) -> str:
-        redacted = secret_redactor.redact(value.strip(), max_length=EVIDENCE_MAX_CHARS)
-        if not redacted.text:
-            raise ValueError("evidence must be non-empty.")
-        return redacted.text
+    def _redact_evidence(cls, value: str) -> str:
+        return _redact_required_field(value, max_length=EVIDENCE_MAX_CHARS, field_name="evidence")
+
+    @field_validator("suggested_fix")
+    @classmethod
+    def _redact_suggested_fix(cls, value: str) -> str:
+        return _redact_required_field(value, max_length=SUGGESTED_FIX_MAX_CHARS, field_name="suggested_fix")
 
     @model_validator(mode="after")
     def _validate_invariants(self) -> "FindingCandidate":
@@ -158,13 +417,27 @@ class AgentDiagnostic(BaseModel):
     message: str = Field(min_length=1, max_length=EVIDENCE_MAX_CHARS)
     source_path: str | None = Field(default=None, max_length=1024)
 
+    @field_validator("code")
+    @classmethod
+    def _validate_code(cls, value: str) -> str:
+        if not _DIAG_CODE_RE.match(value):
+            raise ValueError("diagnostic code must be uppercase alphanumeric with underscores.")
+        return value
+
     @field_validator("message")
     @classmethod
     def _redact_diagnostic_message(cls, value: str) -> str:
-        redacted = secret_redactor.redact(value.strip(), max_length=EVIDENCE_MAX_CHARS)
-        if not redacted.text:
-            raise ValueError("diagnostic message must be non-empty.")
-        return redacted.text
+        return _redact_required_field(value, max_length=EVIDENCE_MAX_CHARS, field_name="message")
+
+    @field_validator("source_path")
+    @classmethod
+    def _validate_optional_source_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return validate_safe_relative_path(value.strip())
+        except RepoAccessError:
+            return None
 
 
 class AgentRunResult(BaseModel):

@@ -61,25 +61,31 @@ class QaAnalyzerAgent:
                 source_files.append(path)
 
         if source_files and not test_files:
-            findings.append(
-                FindingCandidate(
-                    rule_id="AEGIS-QA-001",
-                    rule_version="1.0.0",
-                    agent_id=self.agent_id,
-                    classification=FindingClassification.INFORMATIONAL,
-                    verification_status=FindingVerificationStatus.DETERMINISTIC_VERIFIED,
-                    severity=FindingSeverity.MEDIUM,
-                    confidence=0.95,
-                    title="No automated test files detected for repository source modules",
-                    description=f"Found {len(source_files)} Python source file(s) and 0 test files.",
-                    evidence=f"source_files={len(source_files)}, test_files=0 (first: {source_files[0]})",
-                    source_path=source_files[0],
-                    line_start=1,
-                    line_end=1,
-                    source_revision=rev,
-                    suggested_fix="Add unit and integration tests under a tests/ directory covering core behaviors and edge cases.",
+            first_source = source_files[0]
+            try:
+                repo.read_file(first_source)
+            except RepoAccessError as exc:
+                diagnostics.append(AgentDiagnostic(code=exc.code, message=str(exc), source_path=first_source))
+            else:
+                findings.append(
+                    FindingCandidate(
+                        rule_id="AEGIS-QA-001",
+                        rule_version="1.0.0",
+                        agent_id=self.agent_id,
+                        classification=FindingClassification.INFORMATIONAL,
+                        verification_status=FindingVerificationStatus.DETERMINISTIC_VERIFIED,
+                        severity=FindingSeverity.MEDIUM,
+                        confidence=0.95,
+                        title="No automated test files detected for repository source modules",
+                        description=f"Found {len(source_files)} Python source file(s) and 0 test files.",
+                        evidence=f"source_files={len(source_files)}, test_files=0 (first: {source_files[0]})",
+                        source_path=source_files[0],
+                        line_start=1,
+                        line_end=1,
+                        source_revision=rev,
+                        suggested_fix="Add unit and integration tests under a tests/ directory covering core behaviors and edge cases.",
+                    )
                 )
-            )
 
         for path in test_files:
             try:

@@ -3,9 +3,12 @@ from app.aegis.agents.base import (
     AgentDiagnostic,
     AgentRunResult,
     FindingCandidate,
+    ImmutableRepoSnapshot,
     ReadOnlyAgent,
     ReadOnlyRepoView,
     RepoViewBudget,
+    RepoViewStats,
+    SnapshotConsistencyError,
 )
 from app.aegis.agents.code_review import CodeReviewAgent
 from app.aegis.agents.database_api import DatabaseApiAgent
@@ -26,11 +29,14 @@ __all__ = [
     "DatabaseApiAgent",
     "DevopsAnalyzerAgent",
     "FindingCandidate",
+    "ImmutableRepoSnapshot",
     "QaAnalyzerAgent",
     "ReadOnlyAgent",
     "ReadOnlyRepoView",
     "RepoViewBudget",
+    "RepoViewStats",
     "SecurityAuditorAgent",
+    "SnapshotConsistencyError",
     "SpecialistAgentRegistry",
     "build_default_agent_registry",
     "default_agent_registry",
