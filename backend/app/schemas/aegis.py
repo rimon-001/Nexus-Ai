@@ -186,3 +186,11 @@ class FindingStatusEventResponse(BaseModel):
     new_status: FindingStatus
     reason: str | None = None
     created_at: datetime
+
+
+class AuditSessionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selected_agents: list[str] | None = Field(default=None, min_length=1, max_length=20)
+    analysis_mode: AnalysisMode = AnalysisMode.DETERMINISTIC_LOCAL
+    budget: AuditBudgetConfig = Field(default_factory=AuditBudgetConfig)
