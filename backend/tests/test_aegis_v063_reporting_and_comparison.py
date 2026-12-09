@@ -677,3 +677,335 @@ async def _impl_test_persistence_regression(tmp_path: Path):
             assert report.diagnostics.total == 1
     finally:
         await engine.dispose()
+
+
+# =============================================================================
+# Stage B2.2.1 Review Remediation Tests (B221-REV-01 & B221-REV-02)
+# =============================================================================
+def test_b221_rev01_corrupted_persisted_data_fails_closed(tmp_path: Path):
+    asyncio.run(_impl_test_b221_rev01_corrupted_data(tmp_path))
+
+
+async def _impl_test_b221_rev01_corrupted_data(tmp_path: Path):
+    engine, sf, db_path = await _create_migrated_sessionmaker(tmp_path, "b221_rev01.db")
+    svc = AuditReportService()
+    builder = AuditReportBuilder()
+
+    try:
+        uid, pid, sid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        async with sf() as db:
+            db.add(User(id=uid, email="rev01@nexus.local", display_name="Rev01"))
+            await db.flush()
+            proj = EngineeringProject(id=pid, user_id=uid, name="Rev01Proj", root_path=str(tmp_path))
+            db.add(proj)
+            await db.flush()
+            sess = AuditSession(
+                id=sid,
+                project_id=pid,
+                user_id=uid,
+                selected_agents_json=["security_auditor"],
+                status=AuditSessionStatus.COMPLETED.value,
+                dedup_key="dk-rev01",
+                agent_statuses_json={"security_auditor": "completed"},
+            )
+            db.add(sess)
+            await db.flush()
+            f_row = _seed_finding(session_id=sid, project_id=pid, user_id=uid)
+            d_row = _seed_diagnostic(session_id=sid, project_id=pid, user_id=uid)
+            db.add_all([f_row, d_row])
+            await db.commit()
+            fid, did = f_row.id, d_row.id
+
+        # 1. Corrupted confidence=1.5 in SQLite -> sanitized REPORT_DATA_CORRUPTED (500)
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE audit_findings SET confidence = 1.5 WHERE id = ?", (fid,))
+        conn.commit()
+        conn.close()
+        async with sf() as db:
+            with pytest.raises(ReportingError) as e_conf_high:
+                await svc.generate_report(db, user_id=uid, session_id=sid)
+            assert e_conf_high.value.code == "REPORT_DATA_CORRUPTED"
+            assert e_conf_high.value.http_status == 500
+            assert "1.5" not in str(e_conf_high.value)
+            assert "ValidationError" not in str(e_conf_high.value)
+            assert "input_value" not in str(e_conf_high.value)
+
+        # Restore confidence; test empty required finding string (agent_name="") in SQLite
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE audit_findings SET confidence = 0.9, agent_name = '' WHERE id = ?", (fid,))
+        conn.commit()
+        conn.close()
+        async with sf() as db:
+            with pytest.raises(ReportingError) as e_empty_agent:
+                await svc.generate_report(db, user_id=uid, session_id=sid)
+            assert e_empty_agent.value.code == "REPORT_DATA_CORRUPTED"
+            assert e_empty_agent.value.http_status == 500
+            assert "ValidationError" not in str(e_empty_agent.value)
+            assert "input_value" not in str(e_empty_agent.value)
+
+        # Restore agent_name; test empty required diagnostic string (diagnostic_code="") in SQLite
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE audit_findings SET agent_name = 'security_auditor' WHERE id = ?", (fid,))
+        conn.execute("UPDATE audit_diagnostics SET diagnostic_code = '' WHERE id = ?", (did,))
+        conn.commit()
+        conn.close()
+        async with sf() as db:
+            with pytest.raises(ReportingError) as e_empty_diag:
+                await svc.generate_report(db, user_id=uid, session_id=sid)
+            assert e_empty_diag.value.code == "REPORT_DATA_CORRUPTED"
+            assert e_empty_diag.value.http_status == 500
+            assert "ValidationError" not in str(e_empty_diag.value)
+            assert "input_value" not in str(e_empty_diag.value)
+
+        # Direct builder checks for corrupted ORM attributes that SQLite NOT NULL rejects (None confidence / None timestamps)
+        def _make_inputs(findings_list, diags_list):
+            return AuditReportInputs(
+                project=proj,
+                session=sess,
+                findings_slice=findings_list,
+                total_findings_unfiltered=len(findings_list),
+                total_findings_filtered=len(findings_list),
+                findings_limit=50,
+                findings_offset=0,
+                diagnostics_slice=diags_list,
+                total_diagnostics=len(diags_list),
+                diagnostics_limit=50,
+                diagnostics_offset=0,
+                severity_counts={FindingSeverity.HIGH.value: len(findings_list)},
+                classification_counts={FindingClassification.CONFIRMED_VULNERABILITY.value: len(findings_list)},
+                verification_status_counts={FindingVerificationStatus.DETERMINISTIC_VERIFIED.value: len(findings_list)},
+                finding_status_counts={FindingStatus.OPEN.value: len(findings_list)},
+                diagnostic_severity_counts={DiagnosticSeverity.WARNING.value: len(diags_list)},
+                findings_by_agent={"security_auditor": len(findings_list)},
+                diagnostics_by_agent={"security_auditor": len(diags_list)},
+            )
+
+        # 2. confidence=None
+        f_none_conf = _seed_finding(session_id=sid, project_id=pid, user_id=uid)
+        f_none_conf.confidence = None  # type: ignore[assignment]
+        with pytest.raises(ReportingError) as e_conf_none:
+            builder.build(_make_inputs([f_none_conf], []))
+        assert e_conf_none.value.code == "REPORT_DATA_CORRUPTED"
+        assert e_conf_none.value.http_status == 500
+        assert "NoneType" not in str(e_conf_none.value)
+        assert "ValidationError" not in str(e_conf_none.value)
+
+        # 3. Finding created_at=None
+        f_none_ts = _seed_finding(session_id=sid, project_id=pid, user_id=uid)
+        f_none_ts.created_at = None  # type: ignore[assignment]
+        with pytest.raises(ReportingError) as e_ts_none:
+            builder.build(_make_inputs([f_none_ts], []))
+        assert e_ts_none.value.code == "REPORT_DATA_CORRUPTED"
+        assert e_ts_none.value.http_status == 500
+        assert "NoneType" not in str(e_ts_none.value)
+        assert "AttributeError" not in str(e_ts_none.value)
+
+        # 4. Diagnostic created_at=None
+        d_none_ts = _seed_diagnostic(session_id=sid, project_id=pid, user_id=uid)
+        d_none_ts.created_at = None  # type: ignore[assignment]
+        with pytest.raises(ReportingError) as e_dts_none:
+            builder.build(_make_inputs([], [d_none_ts]))
+        assert e_dts_none.value.code == "REPORT_DATA_CORRUPTED"
+        assert e_dts_none.value.http_status == 500
+        assert "NoneType" not in str(e_dts_none.value)
+    finally:
+        await engine.dispose()
+
+
+def test_b221_rev02_individual_combined_filters_and_owner_isolation(tmp_path: Path):
+    asyncio.run(_impl_test_b221_rev02_filters(tmp_path))
+
+
+async def _impl_test_b221_rev02_filters(tmp_path: Path):
+    engine, sf, _ = await _create_migrated_sessionmaker(tmp_path, "b221_rev02.db")
+    svc = AuditReportService()
+
+    try:
+        u1, u2 = str(uuid.uuid4()), str(uuid.uuid4())
+        p1, p1_other = str(uuid.uuid4()), str(uuid.uuid4())
+        s1, s1_other = str(uuid.uuid4()), str(uuid.uuid4())
+
+        async with sf() as db:
+            db.add_all(
+                [
+                    User(id=u1, email="f1@nexus.local", display_name="F1"),
+                    User(id=u2, email="f2@nexus.local", display_name="F2"),
+                ]
+            )
+            await db.flush()
+            db.add_all(
+                [
+                    EngineeringProject(id=p1, user_id=u1, name="FilterProj1", root_path=str(tmp_path)),
+                    EngineeringProject(id=p1_other, user_id=u1, name="FilterProj2", root_path=str(tmp_path)),
+                ]
+            )
+            await db.flush()
+            db.add_all(
+                [
+                    AuditSession(
+                        id=s1,
+                        project_id=p1,
+                        user_id=u1,
+                        selected_agents_json=["security_auditor", "code_review"],
+                        status=AuditSessionStatus.COMPLETED.value,
+                        dedup_key="dk-f1",
+                        agent_statuses_json={"security_auditor": "completed", "code_review": "completed"},
+                    ),
+                    AuditSession(
+                        id=s1_other,
+                        project_id=p1_other,
+                        user_id=u1,
+                        selected_agents_json=["architecture"],
+                        status=AuditSessionStatus.COMPLETED.value,
+                        dedup_key="dk-f2",
+                        agent_statuses_json={"architecture": "completed"},
+                    ),
+                ]
+            )
+            await db.flush()
+            # 6 findings in s1 across severities, statuses, and agents:
+            # 3x (HIGH, OPEN, security_auditor) -> tests combined filter + pagination
+            # 1x (HIGH, TRIAGED, code_review)
+            # 1x (CRITICAL, OPEN, security_auditor)
+            # 1x (LOW, RESOLVED, code_review)
+            db.add_all(
+                [
+                    _seed_finding(
+                        session_id=s1, project_id=p1, user_id=u1,
+                        agent_name="security_auditor", severity=FindingSeverity.HIGH.value,
+                        finding_status=FindingStatus.OPEN.value, file_path="a.py", line_start=1,
+                    ),
+                    _seed_finding(
+                        session_id=s1, project_id=p1, user_id=u1,
+                        agent_name="security_auditor", severity=FindingSeverity.HIGH.value,
+                        finding_status=FindingStatus.OPEN.value, file_path="b.py", line_start=2,
+                    ),
+                    _seed_finding(
+                        session_id=s1, project_id=p1, user_id=u1,
+                        agent_name="security_auditor", severity=FindingSeverity.HIGH.value,
+                        finding_status=FindingStatus.OPEN.value, file_path="c.py", line_start=3,
+                    ),
+                    _seed_finding(
+                        session_id=s1, project_id=p1, user_id=u1,
+                        agent_name="code_review", severity=FindingSeverity.HIGH.value,
+                        finding_status=FindingStatus.TRIAGED.value, file_path="d.py", line_start=4,
+                    ),
+                    _seed_finding(
+                        session_id=s1, project_id=p1, user_id=u1,
+                        agent_name="security_auditor", severity=FindingSeverity.CRITICAL.value,
+                        finding_status=FindingStatus.OPEN.value, file_path="e.py", line_start=5,
+                    ),
+                    _seed_finding(
+                        session_id=s1, project_id=p1, user_id=u1,
+                        agent_name="code_review", severity=FindingSeverity.LOW.value,
+                        finding_status=FindingStatus.RESOLVED.value, file_path="f.py", line_start=6,
+                    ),
+                    # Finding in a DIFFERENT project/session owned by u1 (must never leak into s1 filtered results)
+                    _seed_finding(
+                        session_id=s1_other, project_id=p1_other, user_id=u1,
+                        agent_name="architecture", severity=FindingSeverity.MEDIUM.value,
+                        finding_status=FindingStatus.ACCEPTED.value, file_path="other.py", line_start=99,
+                    ),
+                ]
+            )
+            await db.commit()
+
+        async with sf() as db:
+            # 1. Individual severity filter (4 HIGH findings in s1, paginated by 2)
+            r_sev_p1 = await svc.generate_report(
+                db, user_id=u1, session_id=s1, severity=FindingSeverity.HIGH, findings_limit=2, findings_offset=0
+            )
+            r_sev_p2 = await svc.generate_report(
+                db, user_id=u1, session_id=s1, severity=FindingSeverity.HIGH, findings_limit=2, findings_offset=2
+            )
+            assert r_sev_p1.findings.total == 4
+            assert len(r_sev_p1.findings.items) == 2 and r_sev_p1.findings.has_more is True
+            assert len(r_sev_p2.findings.items) == 2 and r_sev_p2.findings.has_more is False
+            assert all(f.severity == FindingSeverity.HIGH for f in r_sev_p1.findings.items + r_sev_p2.findings.items)
+            # Session-wide summary & scan_coverage remain full unfiltered counts (6 total)
+            assert r_sev_p1.scan_coverage.total_findings == 6
+            assert r_sev_p1.summary.severity_counts["critical"] == 1
+            assert r_sev_p1.summary.severity_counts["high"] == 4
+            assert r_sev_p1.summary.severity_counts["low"] == 1
+
+            # 2. Individual finding_status filter (4 OPEN findings in s1)
+            r_st = await svc.generate_report(
+                db, user_id=u1, session_id=s1, finding_status=FindingStatus.OPEN, findings_limit=3, findings_offset=0
+            )
+            assert r_st.findings.total == 4
+            assert len(r_st.findings.items) == 3 and r_st.findings.has_more is True
+            assert all(f.finding_status == FindingStatus.OPEN for f in r_st.findings.items)
+            assert r_st.scan_coverage.total_findings == 6
+            assert r_st.summary.finding_status_counts["triaged"] == 1
+            assert r_st.summary.finding_status_counts["resolved"] == 1
+
+            # 3. Individual agent_id filter (2 code_review findings in s1)
+            r_ag = await svc.generate_report(
+                db, user_id=u1, session_id=s1, agent_id="code_review", findings_limit=1, findings_offset=0
+            )
+            assert r_ag.findings.total == 2
+            assert len(r_ag.findings.items) == 1 and r_ag.findings.has_more is True
+            assert r_ag.findings.items[0].agent_id == "code_review"
+            assert r_ag.scan_coverage.total_findings == 6
+
+            # 4. Combined filter: severity=HIGH + finding_status=OPEN + agent_id=security_auditor (3 matches)
+            r_comb_p1 = await svc.generate_report(
+                db,
+                user_id=u1,
+                session_id=s1,
+                severity=FindingSeverity.HIGH,
+                finding_status=FindingStatus.OPEN,
+                agent_id="security_auditor",
+                findings_limit=2,
+                findings_offset=0,
+            )
+            r_comb_p2 = await svc.generate_report(
+                db,
+                user_id=u1,
+                session_id=s1,
+                severity=FindingSeverity.HIGH,
+                finding_status=FindingStatus.OPEN,
+                agent_id="security_auditor",
+                findings_limit=2,
+                findings_offset=2,
+            )
+            assert r_comb_p1.findings.total == 3
+            assert len(r_comb_p1.findings.items) == 2 and r_comb_p1.findings.has_more is True
+            assert len(r_comb_p2.findings.items) == 1 and r_comb_p2.findings.has_more is False
+            for f in r_comb_p1.findings.items + r_comb_p2.findings.items:
+                assert f.severity == FindingSeverity.HIGH
+                assert f.finding_status == FindingStatus.OPEN
+                assert f.agent_id == "security_auditor"
+            assert r_comb_p1.scan_coverage.total_findings == 6
+
+            # 5. Cross-project / cross-session isolation: filtering s1 for s1_other's agent returns 0
+            r_other_agent = await svc.generate_report(
+                db, user_id=u1, session_id=s1, agent_id="architecture"
+            )
+            assert r_other_agent.findings.total == 0
+            assert r_other_agent.findings.items == []
+            assert r_other_agent.findings.has_more is False
+
+            # 6. Cross-user isolation under filters: identical sanitized 404 to missing session
+            with pytest.raises(ReportingError) as e_foreign:
+                await svc.generate_report(
+                    db,
+                    user_id=u2,
+                    session_id=s1,
+                    severity=FindingSeverity.HIGH,
+                    finding_status=FindingStatus.OPEN,
+                    agent_id="security_auditor",
+                )
+            with pytest.raises(ReportingError) as e_missing:
+                await svc.generate_report(
+                    db,
+                    user_id=u2,
+                    session_id=str(uuid.uuid4()),
+                    severity=FindingSeverity.HIGH,
+                )
+            assert e_foreign.value.code == "SESSION_NOT_FOUND"
+            assert e_foreign.value.http_status == 404
+            assert e_foreign.value.code == e_missing.value.code
+            assert str(e_foreign.value) == str(e_missing.value)
+    finally:
+        await engine.dispose()

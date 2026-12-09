@@ -10,8 +10,10 @@ Security & architectural invariants:
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+import math
+from typing import Any, Mapping, Sequence, TypeVar
 from uuid import UUID
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -118,10 +120,125 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _require_utc_timestamp(value: Any, field_name: str) -> datetime:
+    if not isinstance(value, datetime):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted timestamp '{field_name}' is missing or invalid.",
+            http_status=500,
+        )
+    return _as_utc(value)
+
+
+def _optional_utc_timestamp(value: Any, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    return _require_utc_timestamp(value, field_name)
+
+
+def _parse_non_empty_str(value: Any, *, max_length: int, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted field '{field_name}' is missing or invalid.",
+            http_status=500,
+        )
+    stripped = value.strip()
+    if not stripped:
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted field '{field_name}' is empty.",
+            http_status=500,
+        )
+    return stripped[:max_length]
+
+
+def _parse_confidence(value: Any, field_name: str = "finding.confidence") -> float:
+    if value is None or isinstance(value, bool):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted numeric field '{field_name}' is missing or invalid.",
+            http_status=500,
+        )
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted numeric field '{field_name}' is invalid.",
+            http_status=500,
+        ) from None
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted numeric field '{field_name}' is out of allowed bounds.",
+            http_status=500,
+        )
+    return numeric
+
+
+def _parse_optional_int(value: Any, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted integer field '{field_name}' is invalid.",
+            http_status=500,
+        )
+    return value
+
+
+def _parse_non_negative_int(value: Any, field_name: str, *, allow_none_as_zero: bool = False) -> int:
+    if value is None:
+        if allow_none_as_zero:
+            return 0
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted counter '{field_name}' is missing.",
+            http_status=500,
+        )
+    if isinstance(value, bool):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted counter '{field_name}' is invalid.",
+            http_status=500,
+        )
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted counter '{field_name}' is invalid.",
+            http_status=500,
+        ) from None
+    if parsed < 0:
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted counter '{field_name}' is negative.",
+            http_status=500,
+        )
+    return parsed
+
+
+def _construct_model(model_cls: type[_ModelT], context_label: str, **kwargs: Any) -> _ModelT:
+    try:
+        return model_cls(**kwargs)
+    except (ValidationError, TypeError, ValueError, AttributeError):
+        raise ReportingError(
+            "REPORT_DATA_CORRUPTED",
+            f"Persisted {context_label} data failed validation.",
+            http_status=500,
+        ) from None
 
 
 def _redact_required(value: Any, *, max_length: int, field_name: str) -> str:
@@ -365,11 +482,17 @@ class AuditReportBuilder:
         for aid in all_agent_ids:
             st = agent_statuses.get(aid, "not_run")
             agent_coverage.append(
-                AgentCoverageItem(
-                    agent_id=aid,
-                    status=st,
-                    findings_count=max(0, int(inputs.findings_by_agent.get(aid, 0))),
-                    diagnostics_count=max(0, int(inputs.diagnostics_by_agent.get(aid, 0))),
+                _construct_model(
+                    AgentCoverageItem,
+                    "agent coverage",
+                    agent_id=_parse_non_empty_str(aid, max_length=64, field_name="agent_coverage.agent_id"),
+                    status=_parse_non_empty_str(st, max_length=32, field_name="agent_coverage.status"),
+                    findings_count=_parse_non_negative_int(
+                        inputs.findings_by_agent.get(aid, 0), "agent_coverage.findings_count"
+                    ),
+                    diagnostics_count=_parse_non_negative_int(
+                        inputs.diagnostics_by_agent.get(aid, 0), "agent_coverage.diagnostics_count"
+                    ),
                 )
             )
             if session_status in (AuditSessionStatus.COMPLETED, AuditSessionStatus.PARTIALLY_COMPLETED) and st != "completed":
@@ -414,24 +537,32 @@ class AuditReportBuilder:
             cls = _parse_enum(FindingClassification, f.classification, "finding.classification")
             ver = _parse_enum(FindingVerificationStatus, f.verification_status, "finding.verification_status")
             fst = _parse_enum(FindingStatus, f.finding_status, "finding.finding_status")
+            if f.source_revision is not None and not isinstance(f.source_revision, str):
+                raise ReportingError(
+                    "REPORT_DATA_CORRUPTED",
+                    "Persisted field 'finding.source_revision' is invalid.",
+                    http_status=500,
+                )
             finding_items.append(
-                AuditFindingResponse(
+                _construct_model(
+                    AuditFindingResponse,
+                    "finding",
                     finding_id=_parse_uuid(f.id, "finding.id"),
                     session_id=session_uuid,
                     project_id=project_uuid,
-                    agent_id=str(f.agent_name)[:64],
-                    category=str(f.category)[:32],
-                    rule_id=str(f.rule_id)[:128],
-                    rule_version=str(f.rule_version)[:32],
-                    fingerprint=str(f.fingerprint)[:64],
+                    agent_id=_parse_non_empty_str(f.agent_name, max_length=64, field_name="finding.agent_name"),
+                    category=_parse_non_empty_str(f.category, max_length=32, field_name="finding.category"),
+                    rule_id=_parse_non_empty_str(f.rule_id, max_length=128, field_name="finding.rule_id"),
+                    rule_version=_parse_non_empty_str(f.rule_version, max_length=32, field_name="finding.rule_version"),
+                    fingerprint=_parse_non_empty_str(f.fingerprint, max_length=64, field_name="finding.fingerprint"),
                     classification=cls,
                     severity=sev,
-                    confidence=float(f.confidence),
+                    confidence=_parse_confidence(f.confidence, "finding.confidence"),
                     verification_status=ver,
                     source_revision=f.source_revision,
-                    source_path=str(f.file_path)[:1024],
-                    line_start=f.line_start,
-                    line_end=f.line_end,
+                    source_path=_parse_non_empty_str(f.file_path, max_length=1024, field_name="finding.file_path"),
+                    line_start=_parse_optional_int(f.line_start, "finding.line_start"),
+                    line_end=_parse_optional_int(f.line_end, "finding.line_end"),
                     title=_redact_required(f.title, max_length=TITLE_MAX_CHARS, field_name="finding.title"),
                     description=_redact_required(
                         f.description, max_length=DESCRIPTION_MAX_CHARS, field_name="finding.description"
@@ -448,10 +579,10 @@ class AuditReportBuilder:
                         max_length=MAX_REASON_CHARS,
                         field_name="finding.false_positive_reason",
                     ),
-                    first_seen_at=_as_utc(f.first_seen_at),
-                    last_seen_at=_as_utc(f.last_seen_at),
-                    created_at=_as_utc(f.created_at),
-                    updated_at=_as_utc(f.updated_at),
+                    first_seen_at=_require_utc_timestamp(f.first_seen_at, "finding.first_seen_at"),
+                    last_seen_at=_require_utc_timestamp(f.last_seen_at, "finding.last_seen_at"),
+                    created_at=_require_utc_timestamp(f.created_at, "finding.created_at"),
+                    updated_at=_require_utc_timestamp(f.updated_at, "finding.updated_at"),
                 )
             )
 
@@ -472,21 +603,31 @@ class AuditReportBuilder:
         diag_items: list[AuditDiagnosticResponse] = []
         for d in inputs.diagnostics_slice:
             dsev = _parse_enum(DiagnosticSeverity, d.diagnostic_severity, "diagnostic.diagnostic_severity")
+            if d.source_path is not None and not isinstance(d.source_path, str):
+                raise ReportingError(
+                    "REPORT_DATA_CORRUPTED",
+                    "Persisted field 'diagnostic.source_path' is invalid.",
+                    http_status=500,
+                )
             diag_items.append(
-                AuditDiagnosticResponse(
+                _construct_model(
+                    AuditDiagnosticResponse,
+                    "diagnostic",
                     diagnostic_id=_parse_uuid(d.id, "diagnostic.id"),
                     session_id=session_uuid,
                     project_id=project_uuid,
-                    agent_id=str(d.agent_id)[:64],
+                    agent_id=_parse_non_empty_str(d.agent_id, max_length=64, field_name="diagnostic.agent_id"),
                     diagnostic_severity=dsev,
-                    diagnostic_code=str(d.diagnostic_code)[:64],
+                    diagnostic_code=_parse_non_empty_str(
+                        d.diagnostic_code, max_length=64, field_name="diagnostic.diagnostic_code"
+                    ),
                     safe_message=_redact_required(
                         d.safe_message,
                         max_length=MAX_DIAGNOSTIC_MESSAGE_CHARS,
                         field_name="diagnostic.safe_message",
                     ),
-                    source_path=d.source_path[:1024] if isinstance(d.source_path, str) else None,
-                    created_at=_as_utc(d.created_at),
+                    source_path=d.source_path[:1024] if d.source_path is not None else None,
+                    created_at=_require_utc_timestamp(d.created_at, "diagnostic.created_at"),
                 )
             )
 
@@ -505,8 +646,10 @@ class AuditReportBuilder:
         safe_limitations: list[ReportLimitation] = []
         for lim in limitations[:MAX_REPORT_LIMITATIONS]:
             safe_limitations.append(
-                ReportLimitation(
-                    code=lim.code[:64],
+                _construct_model(
+                    ReportLimitation,
+                    "limitation",
+                    code=_parse_non_empty_str(lim.code, max_length=64, field_name="limitation.code"),
                     message=_redact_required(
                         lim.message,
                         max_length=MAX_LIMITATION_MESSAGE_CHARS,
@@ -517,15 +660,65 @@ class AuditReportBuilder:
             )
         safe_limitations.sort(key=lambda item: (item.code, item.agent_id or "", item.message))
 
-        project_ref = AuditReportProjectRef(
+        project_ref = _construct_model(
+            AuditReportProjectRef,
+            "project",
             project_id=project_uuid,
             name=_redact_required(project.name, max_length=MAX_PROJECT_NAME_CHARS, field_name="project.name"),
             access_mode=access_mode,
         )
 
-        gen_ts = _as_utc(inputs.generated_at) if inputs.generated_at is not None else _utc_now()
+        gen_ts = _require_utc_timestamp(inputs.generated_at, "generated_at") if inputs.generated_at is not None else _utc_now()
 
-        return AuditReportResponse(
+        scan_coverage = _construct_model(
+            ScanCoverageSummary,
+            "scan coverage",
+            files_scanned=_parse_non_negative_int(session.files_scanned, "session.files_scanned", allow_none_as_zero=True),
+            bytes_scanned=_parse_non_negative_int(session.bytes_scanned, "session.bytes_scanned", allow_none_as_zero=True),
+            total_findings=_parse_non_negative_int(inputs.total_findings_unfiltered, "scan_coverage.total_findings"),
+            total_diagnostics=_parse_non_negative_int(inputs.total_diagnostics, "scan_coverage.total_diagnostics"),
+        )
+        summary = _construct_model(
+            AuditReportSummary,
+            "summary",
+            severity_counts=severity_counts,
+            classification_counts=classification_counts,
+            verification_status_counts=verification_counts,
+            finding_status_counts=finding_status_counts,
+            diagnostic_severity_counts=diag_severity_counts,
+            verified_findings_count=verified_count,
+            unverified_observations_count=unverified_count,
+        )
+        findings_page = _construct_model(
+            PaginatedFindingsPage,
+            "findings page",
+            items=finding_items,
+            total=_parse_non_negative_int(inputs.total_findings_filtered, "findings.total"),
+            limit=inputs.findings_limit,
+            offset=inputs.findings_offset,
+            has_more=(inputs.findings_offset + len(finding_items)) < inputs.total_findings_filtered,
+        )
+        diagnostics_page = _construct_model(
+            PaginatedDiagnosticsPage,
+            "diagnostics page",
+            items=diag_items,
+            total=_parse_non_negative_int(inputs.total_diagnostics, "diagnostics.total"),
+            limit=inputs.diagnostics_limit,
+            offset=inputs.diagnostics_offset,
+            has_more=(inputs.diagnostics_offset + len(diag_items)) < inputs.total_diagnostics,
+        )
+        generation_metadata = _construct_model(
+            ReportGenerationMetadata,
+            "generation metadata",
+            generated_at=gen_ts,
+            started_at=_optional_utc_timestamp(session.started_at, "session.started_at"),
+            completed_at=_optional_utc_timestamp(session.completed_at, "session.completed_at"),
+            attempt_count=_parse_non_negative_int(session.attempt_count, "session.attempt_count", allow_none_as_zero=True),
+        )
+
+        return _construct_model(
+            AuditReportResponse,
+            "audit report",
             report_schema_version=REPORT_SCHEMA_VERSION,
             session_id=session_uuid,
             project=project_ref,
@@ -539,42 +732,12 @@ class AuditReportBuilder:
             selected_agents=selected_agents,
             agent_statuses=agent_statuses,
             agent_coverage=agent_coverage,
-            scan_coverage=ScanCoverageSummary(
-                files_scanned=max(0, int(session.files_scanned or 0)),
-                bytes_scanned=max(0, int(session.bytes_scanned or 0)),
-                total_findings=max(0, int(inputs.total_findings_unfiltered)),
-                total_diagnostics=max(0, int(inputs.total_diagnostics)),
-            ),
-            summary=AuditReportSummary(
-                severity_counts=severity_counts,
-                classification_counts=classification_counts,
-                verification_status_counts=verification_counts,
-                finding_status_counts=finding_status_counts,
-                diagnostic_severity_counts=diag_severity_counts,
-                verified_findings_count=verified_count,
-                unverified_observations_count=unverified_count,
-            ),
-            findings=PaginatedFindingsPage(
-                items=finding_items,
-                total=inputs.total_findings_filtered,
-                limit=inputs.findings_limit,
-                offset=inputs.findings_offset,
-                has_more=(inputs.findings_offset + len(finding_items)) < inputs.total_findings_filtered,
-            ),
-            diagnostics=PaginatedDiagnosticsPage(
-                items=diag_items,
-                total=inputs.total_diagnostics,
-                limit=inputs.diagnostics_limit,
-                offset=inputs.diagnostics_offset,
-                has_more=(inputs.diagnostics_offset + len(diag_items)) < inputs.total_diagnostics,
-            ),
+            scan_coverage=scan_coverage,
+            summary=summary,
+            findings=findings_page,
+            diagnostics=diagnostics_page,
             limitations=safe_limitations,
-            generation_metadata=ReportGenerationMetadata(
-                generated_at=gen_ts,
-                started_at=_as_utc(session.started_at) if session.started_at is not None else None,
-                completed_at=_as_utc(session.completed_at) if session.completed_at is not None else None,
-                attempt_count=max(0, int(session.attempt_count or 0)),
-            ),
+            generation_metadata=generation_metadata,
         )
 
     @staticmethod
@@ -588,7 +751,7 @@ class AuditReportBuilder:
                     f"Persisted aggregate key for '{field_name}' is not a recognized enum value.",
                     http_status=500,
                 )
-            counts[key] = max(0, int(cnt))
+            counts[key] = _parse_non_negative_int(cnt, f"{field_name}.{key}")
         return counts
 
 
