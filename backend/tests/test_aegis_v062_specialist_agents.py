@@ -446,7 +446,7 @@ def test_low02_per_agent_listing_cap_and_truncation_reporting(tmp_path):
     assert view_full.listing_truncated is False
 
     res = default_agent_registry.run_agent("code_review", snap, max_files_listed=2)
-    assert res.status == "completed"
+    assert res.status == "partial"
     assert res.files_inspected == 2
     assert any(d.code == "AGENT_LISTING_TRUNCATED" for d in res.diagnostics)
 
@@ -518,3 +518,261 @@ def test_unreadable_invalid_files_and_agent_crash_isolation(tmp_path):
     assert res["crashing_agent"].status == "failed"
     assert res["crashing_agent"].error_code == "AGENT_EXECUTION_ERROR"
     assert res["security_auditor"].status == "completed"
+
+
+# ---------------------------------------------------------------------------
+# REV2-01..REV2-04 Remediation Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_rev2_01_validation_errors_never_leak_secrets_across_all_representations(monkeypatch, caplog):
+    import logging
+    import traceback
+
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    logger = logging.getLogger("nexus.aegis.rev2_01_test")
+
+    def _assert_no_secret_leak(exc: ValidationError) -> None:
+        formatted_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        logger.error("validation failure: %s | errors=%s", exc, exc.errors())
+        assert secret not in str(exc)
+        assert secret not in repr(exc)
+        assert secret not in str(exc.errors())
+        assert secret not in exc.json()
+        assert secret not in formatted_tb
+        assert secret not in caplog.text
+        assert exc.__cause__ is None
+
+    # 1. Forced secret_redactor.redact() exception while processing actual synthetic secret
+    def _boom(*args, **kwargs):
+        raise RedactionError("REDACTION_ENGINE_ERROR")
+
+    monkeypatch.setattr(secret_redactor, "redact", _boom)
+    for field_name in ("title", "description", "evidence", "suggested_fix"):
+        kwargs = {
+            "rule_id": "AEGIS-REV2-001",
+            "rule_version": "1.0.0",
+            "agent_id": "security_auditor",
+            "classification": FindingClassification.INFORMATIONAL,
+            "severity": FindingSeverity.LOW,
+            "confidence": 0.8,
+            "title": "Safe title",
+            "description": "Safe desc",
+            "evidence": "Safe evidence",
+            "source_path": "app/main.py",
+            "source_revision": "abc1234@snap:0123456789abcdef",
+            "suggested_fix": "Safe fix",
+        }
+        kwargs[field_name] = f"Leaked {secret} in {field_name}"
+        with pytest.raises(ValidationError) as exc_info:
+            FindingCandidate(**kwargs)
+        _assert_no_secret_leak(exc_info.value)
+        assert "Secret redaction failed" in str(exc_info.value)
+
+    with pytest.raises(ValidationError) as diag_exc_info:
+        AgentDiagnostic(code="REDACT_ERR", message=f"Diagnostic secret {secret}")
+    _assert_no_secret_leak(diag_exc_info.value)
+
+    # Restore redactor and test ordinary validation failures with secrets present
+    monkeypatch.undo()
+
+    # 2. Ordinary validation failures (invalid rule_id, out-of-range confidence, reversed lines, extra field, model_validate)
+    for bad_payload in [
+        {
+            "rule_id": f"bad {secret}",
+            "rule_version": "1.0.0",
+            "agent_id": "security_auditor",
+            "classification": FindingClassification.INFORMATIONAL,
+            "severity": FindingSeverity.LOW,
+            "confidence": 0.8,
+            "title": f"T {secret}",
+            "description": f"D {secret}",
+            "evidence": f"E {secret}",
+            "source_path": "app/main.py",
+            "source_revision": "abc1234@snap:0123456789abcdef",
+            "suggested_fix": f"F {secret}",
+        },
+        {
+            "rule_id": "AEGIS-REV2-002",
+            "rule_version": "1.0.0",
+            "agent_id": "security_auditor",
+            "classification": FindingClassification.INFORMATIONAL,
+            "severity": FindingSeverity.LOW,
+            "confidence": 9.9,  # out of range
+            "title": f"T {secret}",
+            "description": f"D {secret}",
+            "evidence": f"E {secret}",
+            "source_path": "app/main.py",
+            "line_start": 10,
+            "line_end": 2,  # reversed
+            "source_revision": "abc1234@snap:0123456789abcdef",
+            "suggested_fix": f"F {secret}",
+            "extra_secret_field": secret,
+        },
+    ]:
+        with pytest.raises(ValidationError) as ord_exc:
+            FindingCandidate.model_validate(bad_payload)
+        _assert_no_secret_leak(ord_exc.value)
+
+    with pytest.raises(ValidationError) as diag_ord_exc:
+        AgentDiagnostic(code="bad-code", message=f"Secret {secret}")
+    _assert_no_secret_leak(diag_ord_exc.value)
+
+
+def test_rev2_02_partial_status_for_listing_file_and_byte_budgets(tmp_path):
+    repo = tmp_path / "partial_repo"
+    repo.mkdir()
+    for name in ("a.py", "b.py", "c.py"):
+        (repo / name).write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+    snap = ImmutableRepoSnapshot.capture(LocalRepoReader(repo))
+
+    # Full scan within budgets -> completed
+    full_res = default_agent_registry.run_agent(
+        "code_review", snap, max_files_listed=10, max_files_read=10, max_total_bytes_read=4096
+    )
+    assert full_res.status == "completed"
+    assert full_res.files_inspected == 3
+
+    # Listing truncation -> partial + AGENT_LISTING_TRUNCATED
+    list_res = default_agent_registry.run_agent(
+        "code_review", snap, max_files_listed=1, max_files_read=10, max_total_bytes_read=4096
+    )
+    assert list_res.status == "partial"
+    assert any(d.code == "AGENT_LISTING_TRUNCATED" for d in list_res.diagnostics)
+
+    # File-read budget exhaustion -> partial + AGENT_FILE_BUDGET_EXCEEDED
+    file_res = default_agent_registry.run_agent(
+        "code_review", snap, max_files_listed=10, max_files_read=1, max_total_bytes_read=4096
+    )
+    assert file_res.status == "partial"
+    assert any(d.code == "AGENT_FILE_BUDGET_EXCEEDED" for d in file_res.diagnostics)
+
+    # Byte-read budget exhaustion -> partial + AGENT_BYTE_BUDGET_EXCEEDED
+    byte_res = default_agent_registry.run_agent(
+        "code_review", snap, max_files_listed=10, max_files_read=10, max_total_bytes_read=15
+    )
+    assert byte_res.status == "partial"
+    assert any(d.code == "AGENT_BYTE_BUDGET_EXCEEDED" for d in byte_res.diagnostics)
+
+
+def test_rev2_03_registry_blocks_model_construct_bypasses_and_isolates_siblings(tmp_path):
+    repo = _build_clean_fixture_repo(tmp_path)
+    reg = build_default_agent_registry()
+    secret = "AKIAIOSFODNN7EXAMPLE"
+
+    class _ConstructMalformedPathAgent:
+        agent_id = "mc_bad_path"
+        allowed_globs: tuple[str, ...] = ()
+
+        def analyze(self, repo_view: ReadOnlyRepoView) -> AgentRunResult:
+            repo_view.read_file("app/service.py")
+            bad = FindingCandidate.model_construct(
+                rule_id="MC-001",
+                rule_version="1.0.0",
+                agent_id=self.agent_id,
+                classification=FindingClassification.INFORMATIONAL,
+                verification_status=FindingVerificationStatus.DETERMINISTIC_VERIFIED,
+                severity=FindingSeverity.LOW,
+                confidence=0.9,
+                title="Bypassed path",
+                description="Bypassed validator",
+                evidence="line",
+                source_path="../etc/passwd",
+                line_start=1,
+                line_end=1,
+                source_revision=repo_view.source_revision,
+                suggested_fix="None",
+            )
+            return AgentRunResult.model_construct(
+                agent_id=self.agent_id,
+                status="completed",
+                source_revision=repo_view.source_revision,
+                findings=[bad],
+                diagnostics=[],
+            )
+
+    class _ConstructBadLinesAndHeuristicAgent:
+        agent_id = "mc_bad_lines"
+        allowed_globs: tuple[str, ...] = ()
+
+        def analyze(self, repo_view: ReadOnlyRepoView) -> AgentRunResult:
+            repo_view.read_file("app/service.py")
+            bad = FindingCandidate.model_construct(
+                rule_id="MC-002",
+                rule_version="1.0.0",
+                agent_id=self.agent_id,
+                classification=FindingClassification.CONFIRMED_VULNERABILITY,
+                verification_status=FindingVerificationStatus.HEURISTIC_UNVERIFIED,
+                severity=FindingSeverity.HIGH,
+                confidence=0.5,
+                title="Reversed lines + heuristic confirmed",
+                description="Bypassed model_validator",
+                evidence="line",
+                source_path="app/service.py",
+                line_start=5,
+                line_end=1,
+                source_revision=repo_view.source_revision,
+                suggested_fix="None",
+            )
+            return AgentRunResult.model_construct(
+                agent_id=self.agent_id,
+                status="completed",
+                source_revision=repo_view.source_revision,
+                findings=[bad],
+                diagnostics=[],
+            )
+
+    class _ConstructSecretSmuggleAgent:
+        agent_id = "mc_secret_smuggle"
+        allowed_globs: tuple[str, ...] = ()
+
+        def analyze(self, repo_view: ReadOnlyRepoView) -> AgentRunResult:
+            repo_view.read_file("app/service.py")
+            bad = FindingCandidate.model_construct(
+                rule_id="MC-003",
+                rule_version="1.0.0",
+                agent_id=self.agent_id,
+                classification=FindingClassification.INFORMATIONAL,
+                verification_status=FindingVerificationStatus.DETERMINISTIC_VERIFIED,
+                severity=FindingSeverity.LOW,
+                confidence=0.9,
+                title=f"Smuggled {secret}",
+                description="Bypassed redaction via model_construct",
+                evidence="def add(a: int, b: int) -> int:",
+                source_path="app/service.py",
+                line_start=1,
+                line_end=1,
+                source_revision=repo_view.source_revision,
+                suggested_fix="None",
+            )
+            return AgentRunResult.model_construct(
+                agent_id=self.agent_id,
+                status="completed",
+                source_revision=repo_view.source_revision,
+                findings=[bad],
+                diagnostics=[],
+            )
+
+    reg.register(_ConstructMalformedPathAgent())
+    reg.register(_ConstructBadLinesAndHeuristicAgent())
+    reg.register(_ConstructSecretSmuggleAgent())
+
+    results = reg.run_selected(
+        LocalRepoReader(repo),
+        agent_ids=["mc_bad_path", "mc_bad_lines", "mc_secret_smuggle", "code_review"],
+    )
+    for bad_id in ("mc_bad_path", "mc_bad_lines", "mc_secret_smuggle"):
+        assert results[bad_id].status == "failed"
+        assert results[bad_id].error_code == "PROVENANCE_VIOLATION"
+        assert results[bad_id].findings == []
+        assert secret not in results[bad_id].model_dump_json()
+
+    # Unaffected sibling completes cleanly
+    assert results["code_review"].status == "completed"
+
+
+def test_rev2_04_snapshot_drift_limitation_documented():
+    doc = ImmutableRepoSnapshot.has_drifted_from.__doc__ or ""
+    assert "same-size in-place" in doc.lower()
+    assert "does not claim atomic working-tree snapshot" in doc.lower()
+    assert "automated patching" in doc.lower()

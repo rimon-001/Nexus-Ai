@@ -4,8 +4,9 @@ import fnmatch
 import hashlib
 import re
 from types import MappingProxyType
-from typing import Literal, Mapping, Protocol, runtime_checkable
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from typing import Any, Literal, Mapping, Protocol, runtime_checkable
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from app.aegis.redactor import RedactionError, secret_redactor
 from app.aegis.repo_access import RepoAccessError, RepoAccessProvider, RepoFileEntry
@@ -24,6 +25,96 @@ _RULE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
 _AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _RULE_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,2}(?:[A-Za-z0-9.\-]*)?$")
 _DIAG_CODE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
+
+PARTIAL_BUDGET_DIAGNOSTIC_CODES: frozenset[str] = frozenset(
+    {
+        "AGENT_LISTING_TRUNCATED",
+        "AGENT_FILE_BUDGET_EXCEEDED",
+        "AGENT_BYTE_BUDGET_EXCEEDED",
+        "SESSION_BYTE_LIMIT_EXCEEDED",
+    }
+)
+
+
+def _sanitize_error_text(raw_text: str) -> str:
+    """Redact or replace validation error text so raw secrets can never escape."""
+    if "Secret redaction failed" in raw_text:
+        return "Secret redaction failed; raw content withheld."
+    try:
+        redacted = secret_redactor.redact(raw_text, max_length=200)
+        return redacted.text or "Validation failed; input withheld."
+    except Exception:
+        return "Validation failed; raw input withheld."
+
+
+def _sanitize_validation_error(
+    model_name: str,
+    exc: ValidationError,
+    *,
+    known_fields: frozenset[str],
+) -> ValidationError:
+    """Rebuild ValidationError without raw input values in str(), .errors(), or .json()."""
+    line_errors: list[InitErrorDetails] = []
+    for err in exc.errors(include_url=False, include_context=False, include_input=False):
+        err_type = str(err.get("type") or "value_error")
+        loc = err.get("loc") or ()
+        safe_loc = tuple(
+            item
+            if (isinstance(item, int) or (isinstance(item, str) and item in known_fields))
+            else _sanitize_error_text(str(item))
+            for item in loc
+        )
+        safe_msg = _sanitize_error_text(str(err.get("msg") or "Validation failed."))
+        line_errors.append(
+            InitErrorDetails(
+                type=PydanticCustomError(err_type, "{message}", {"message": safe_msg}),
+                loc=safe_loc,
+                input="[REDACTED_INPUT]",
+            )
+        )
+    return ValidationError.from_exception_data(
+        title=model_name,
+        line_errors=line_errors,
+        hide_input=True,
+    )
+
+
+class _SafeRedactedModel(BaseModel):
+    """Base Pydantic model whose ValidationError never leaks raw input in str(), .errors(), or .json()."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    def __init__(self, **data: Any) -> None:
+        try:
+            super().__init__(**data)
+        except ValidationError as exc:
+            raise _sanitize_validation_error(
+                type(self).__name__,
+                exc,
+                known_fields=frozenset(type(self).model_fields.keys()),
+            ) from None
+
+    @classmethod
+    def model_validate(cls, obj: Any, **kwargs: Any):  # type: ignore[override]
+        try:
+            return super().model_validate(obj, **kwargs)
+        except ValidationError as exc:
+            raise _sanitize_validation_error(
+                cls.__name__,
+                exc,
+                known_fields=frozenset(cls.model_fields.keys()),
+            ) from None
+
+    @classmethod
+    def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs: Any):  # type: ignore[override]
+        try:
+            return super().model_validate_json(json_data, **kwargs)
+        except ValidationError as exc:
+            raise _sanitize_validation_error(
+                cls.__name__,
+                exc,
+                known_fields=frozenset(cls.model_fields.keys()),
+            ) from None
 
 
 class SnapshotConsistencyError(RuntimeError):
@@ -48,23 +139,28 @@ class RepoViewStats:
     files_read: int
     bytes_read: int
     listing_truncated: bool = False
+    file_budget_exhausted: bool = False
+    byte_budget_exhausted: bool = False
 
 
 class ImmutableRepoSnapshot:
     """Frozen in-memory repository snapshot captured once through RepoAccessProvider.
 
-    Provides:
-    - Content-bound snapshot identity (<base_revision>@snap:<digest>) rather than equating
-      Git HEAD with an immutable working tree.
-    - Detection of concurrent revision, tree-manifest, or file-size mutations during capture
-      (fail-closed via SnapshotConsistencyError).
-    - Full isolation between agents in a run so one agent's reads never exhaust another
-      agent's provider-level byte counter.
+    Guarantees within the v0.6.1 read-only provider contract:
+    - All agents in a run inspect the exact same frozen in-memory file bytes.
+    - Snapshot identity (<base_revision>@snap:<digest>) binds findings to the captured
+      content hash rather than equating Git HEAD with an immutable working tree.
+    - Concurrent changes to revision, file manifest (added/removed paths or byte sizes),
+      or mid-read file lengths during capture fail closed via SnapshotConsistencyError.
 
-    Limitation: because v0.6.1 RepoAccessProvider exposes list_files(), read_file(), and
-    get_source_revision() without atomic OS-level snapshots or file inodes/mtimes, a
-    same-size in-place edit occurring after a file is read and before capture finishes
-    cannot be detected without re-reading every file.
+    Residual limitation (does NOT guarantee an OS-level atomic working-tree snapshot):
+    - Because the v0.6.1 RepoAccessProvider exposes only list_files(), read_file(), and
+      get_source_revision() without OS snapshots, inodes, or mtimes, a same-size in-place
+      edit occurring after a file is read and before capture finishes cannot be detected
+      without re-reading every file.
+    - Acceptable for v0.6.2 read-only static analysis; stronger source verification
+      (e.g., per-file content hash re-checks, Git tree/blob reads, or OS file metadata)
+      is required before any v0.7 automated patching or write/repair workflow.
     """
 
     def __init__(
@@ -117,7 +213,6 @@ class ImmutableRepoSnapshot:
                 continue
 
             encoded = content.encode("utf-8")
-            # Detect mid-capture file resize between list_files() and read_file()
             if "\ufffd" not in content and len(encoded) != entry.size_bytes:
                 raise SnapshotConsistencyError(
                     "SNAPSHOT_CONTENT_CHANGED",
@@ -154,7 +249,23 @@ class ImmutableRepoSnapshot:
         )
 
     def has_drifted_from(self, provider: RepoAccessProvider) -> bool:
-        """Check whether the underlying provider's revision or manifest changed since capture."""
+        """Check whether detectable repository metadata drifted from this frozen snapshot.
+
+        Distinction of guarantees:
+        - Frozen in-memory snapshot consistency: agents always read the exact frozen bytes
+          captured in this ImmutableRepoSnapshot and never mix pre-edit and post-edit content.
+        - Detectable repository drift: returns True if provider.get_source_revision() changed
+          or if the sorted (relative_path, size_bytes) manifest from provider.list_files()
+          changed (file additions, deletions, renames, or size changes).
+        - Undetectable same-size in-place edits: because the v0.6.1 RepoAccessProvider contract
+          exposes only list_files(), read_file(), and get_source_revision() without OS-level
+          atomic snapshots, inode metadata, or modification timestamps, same-size in-place file
+          edits after capture are NOT detected by this check without re-reading every file.
+
+        This method does not claim atomic working-tree snapshot guarantees. Stronger content
+        verification (such as per-file hash re-reads or Git tree/blob verification) is required
+        before any future automated patching or repository-repair workflow.
+        """
         if isinstance(provider, ImmutableRepoSnapshot):
             return provider.snapshot_revision != self._snapshot_revision
         try:
@@ -211,7 +322,7 @@ class ReadOnlyRepoView:
     """Bounded, read-only proxy wrapping RepoAccessProvider for a single specialist agent.
 
     Never exposes root_path, raw Path objects, write operations, shell APIs, or DB access.
-    Tracks all successfully inspected files and line counts for framework provenance checks.
+    Tracks all successfully inspected files, line counts, and budget-exhaustion states.
     """
 
     def __init__(
@@ -227,6 +338,8 @@ class ReadOnlyRepoView:
         self._listed_entries: list[RepoFileEntry] | None = None
         self._known_sizes: dict[str, int] = {}
         self._listing_truncated = False
+        self._file_budget_exhausted = False
+        self._byte_budget_exhausted = False
         self._files_read = 0
         self._bytes_read = 0
         self._inspected_line_counts: dict[str, int] = {}
@@ -240,6 +353,14 @@ class ReadOnlyRepoView:
         return self._listing_truncated
 
     @property
+    def file_budget_exhausted(self) -> bool:
+        return self._file_budget_exhausted
+
+    @property
+    def byte_budget_exhausted(self) -> bool:
+        return self._byte_budget_exhausted
+
+    @property
     def budget(self) -> RepoViewBudget:
         return self._budget
 
@@ -250,6 +371,8 @@ class ReadOnlyRepoView:
             files_read=self._files_read,
             bytes_read=self._bytes_read,
             listing_truncated=self._listing_truncated,
+            file_budget_exhausted=self._file_budget_exhausted,
+            byte_budget_exhausted=self._byte_budget_exhausted,
         )
 
     def was_file_read(self, relative_path: str) -> bool:
@@ -295,17 +418,19 @@ class ReadOnlyRepoView:
         if not self._matches_scope(clean_path):
             raise RepoAccessError("SCOPE_DENIED", f"File is outside this agent's allowed scope: {clean_path}")
         if self._files_read >= self._budget.max_files_read:
+            self._file_budget_exhausted = True
             raise RepoAccessError("AGENT_FILE_BUDGET_EXCEEDED", "Agent per-run file read limit exceeded.")
 
-        # Pre-read size check using known listing metadata before invoking provider
         self._ensure_listing()
         known_size = self._known_sizes.get(clean_path)
         if known_size is not None and self._bytes_read + known_size > self._budget.max_total_bytes_read:
+            self._byte_budget_exhausted = True
             raise RepoAccessError("AGENT_BYTE_BUDGET_EXCEEDED", "Agent per-run byte read limit exceeded.")
 
         content = self._provider.read_file(clean_path)
         encoded_size = len(content.encode("utf-8"))
         if self._bytes_read + encoded_size > self._budget.max_total_bytes_read:
+            self._byte_budget_exhausted = True
             raise RepoAccessError("AGENT_BYTE_BUDGET_EXCEEDED", "Agent per-run byte read limit exceeded.")
 
         self._files_read += 1
@@ -326,10 +451,8 @@ def _redact_required_field(value: str, *, max_length: int, field_name: str) -> s
     return redacted.text
 
 
-class FindingCandidate(BaseModel):
+class FindingCandidate(_SafeRedactedModel):
     """Strict, evidence-backed finding candidate emitted by a deterministic specialist agent."""
-
-    model_config = ConfigDict(extra="forbid")
 
     rule_id: str = Field(min_length=1, max_length=128)
     rule_version: str = Field(min_length=1, max_length=32)
@@ -410,9 +533,7 @@ class FindingCandidate(BaseModel):
         return self
 
 
-class AgentDiagnostic(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class AgentDiagnostic(_SafeRedactedModel):
     code: str = Field(min_length=1, max_length=64)
     message: str = Field(min_length=1, max_length=EVIDENCE_MAX_CHARS)
     source_path: str | None = Field(default=None, max_length=1024)
@@ -440,11 +561,19 @@ class AgentDiagnostic(BaseModel):
             return None
 
 
-class AgentRunResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class AgentRunResult(_SafeRedactedModel):
+    """Structured output of a specialist agent run.
+
+    Status semantics:
+    - "completed": All in-scope files were inspected without hitting listing, file, or byte caps.
+    - "partial": Valid, provenance-verified findings were produced, but inspection was incomplete
+      due to listing truncation or file/byte budget exhaustion (detailed in diagnostics).
+    - "failed": Run failed closed due to an agent crash, provenance/schema violation, or
+      snapshot consistency error; findings is always empty and error_code is populated.
+    """
 
     agent_id: str
-    status: Literal["completed", "failed"]
+    status: Literal["completed", "partial", "failed"]
     source_revision: str
     findings: list[FindingCandidate] = Field(default_factory=list)
     diagnostics: list[AgentDiagnostic] = Field(default_factory=list)
