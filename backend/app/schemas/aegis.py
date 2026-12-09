@@ -55,6 +55,12 @@ class FindingVerificationStatus(StrEnum):
     USER_CONFIRMED = "user_confirmed"
 
 
+class DiagnosticSeverity(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    ERROR = "error"
+
+
 class EngineeringProjectCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -85,3 +91,98 @@ class EngineeringProjectResponse(BaseModel):
     excluded_globs: list[str]
     created_at: datetime
     updated_at: datetime
+
+
+class AuditBudgetConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_files_listed: int = Field(default=500, ge=1, le=2000)
+    max_files_read: int = Field(default=250, ge=1, le=1000)
+    max_total_bytes_read: int = Field(default=4_194_304, ge=1024, le=16_777_216)
+
+
+class AuditSessionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: UUID
+    project_id: UUID
+    analysis_mode: AnalysisMode
+    source_revision: str | None = None
+    snapshot_id: str | None = None
+    selected_agents: list[str]
+    audit_config: dict
+    status: AuditSessionStatus
+    agent_statuses: dict[str, str]
+    files_scanned: int = Field(ge=0)
+    bytes_scanned: int = Field(ge=0)
+    findings_count: int = Field(ge=0)
+    summary: dict
+    error_code: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AuditDiagnosticResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    diagnostic_id: UUID
+    session_id: UUID
+    project_id: UUID
+    agent_id: str
+    diagnostic_severity: DiagnosticSeverity
+    diagnostic_code: str
+    safe_message: str
+    source_path: str | None = None
+    created_at: datetime
+
+
+class AuditFindingResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: UUID
+    session_id: UUID
+    project_id: UUID
+    agent_id: str
+    category: str
+    rule_id: str
+    rule_version: str
+    fingerprint: str
+    classification: FindingClassification
+    severity: FindingSeverity
+    confidence: float = Field(ge=0.0, le=1.0)
+    verification_status: FindingVerificationStatus
+    source_revision: str | None = None
+    source_path: str
+    line_start: int | None = None
+    line_end: int | None = None
+    title: str
+    description: str
+    evidence: str | None = None
+    suggested_fix: str
+    finding_status: FindingStatus
+    false_positive_reason: str | None = None
+    first_seen_at: datetime
+    last_seen_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+class FindingStatusUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    finding_status: FindingStatus
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class FindingStatusEventResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: UUID
+    finding_id: UUID
+    project_id: UUID
+    previous_status: FindingStatus
+    new_status: FindingStatus
+    reason: str | None = None
+    created_at: datetime

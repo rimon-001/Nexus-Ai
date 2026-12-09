@@ -1,3 +1,11 @@
+"""Aegis engineering audit ORM models.
+
+Retention policy (v0.6.3):
+- All audit tables (audit_sessions, audit_consent_records, audit_findings,
+  audit_diagnostics, audit_finding_status_events) use ON DELETE CASCADE from
+  engineering_projects and users.
+- Deleting an EngineeringProject permanently removes all associated audit history.
+"""
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
@@ -33,7 +41,9 @@ class AuditSession(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     analysis_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="deterministic_local")
     source_revision: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     selected_agents_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    audit_config_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", index=True)
     dedup_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     worker_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -48,6 +58,11 @@ class AuditSession(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
+
+    __table_args__ = (
+        Index("ix_audit_sessions_project_created", "project_id", "created_at"),
+    )
 
 
 class AuditConsentRecord(Base):
@@ -100,4 +115,33 @@ class AuditFinding(Base):
 
     __table_args__ = (
         Index("ix_audit_findings_project_fingerprint", "project_id", "fingerprint"),
+        Index("uq_audit_findings_session_fingerprint", "session_id", "fingerprint", unique=True),
     )
+
+
+class AuditDiagnosticRecord(Base):
+    __tablename__ = "audit_diagnostics"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    session_id: Mapped[str] = mapped_column(String(36), ForeignKey("audit_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("engineering_projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    diagnostic_severity: Mapped[str] = mapped_column(String(16), nullable=False, default="warning")
+    diagnostic_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    safe_message: Mapped[str] = mapped_column(String(500), nullable=False)
+    source_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AuditFindingStatusEvent(Base):
+    __tablename__ = "audit_finding_status_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    finding_id: Mapped[str] = mapped_column(String(36), ForeignKey("audit_findings.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("engineering_projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    previous_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    new_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
