@@ -47,6 +47,7 @@ from app.schemas.aegis import (
 MAX_FINDINGS_PER_SESSION = 500
 MAX_DIAGNOSTICS_PER_SESSION = 200
 MAX_REASON_CHARS = 500
+MAX_DIAGNOSTIC_MESSAGE_CHARS = 500
 
 _AGENT_CATEGORY_MAP: dict[str, str] = {
     "security_auditor": "security",
@@ -132,6 +133,12 @@ class PersistenceError(RuntimeError):
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _extract_untrusted_model_dict(obj: Any) -> dict[str, Any] | None:
@@ -268,24 +275,46 @@ class AuditPersistenceService:
         session_id: str,
         user_id: str,
         error_code: str,
+        expected_worker_id: str | None = None,
+        now: datetime | None = None,
     ) -> None:
-        """Mark an audit session failed in its own dedicated transaction after a rollback."""
+        """Mark a running audit session failed in its own dedicated transaction with strict fencing."""
         safe_code = error_code[:64] if error_code else "PERSISTENCE_FAILED"
-        now = _utc_now()
-        stmt = (
-            update(AuditSession)
-            .where(
-                AuditSession.id == session_id,
-                AuditSession.user_id == user_id,
+        ts = _as_utc(now) if now is not None else _utc_now()
+        conditions = [
+            AuditSession.id == session_id,
+            AuditSession.user_id == user_id,
+            AuditSession.status == AuditSessionStatus.RUNNING.value,
+            AuditSession.cancel_requested_at.is_(None),
+        ]
+        if expected_worker_id is not None:
+            conditions.extend(
+                [
+                    AuditSession.worker_id == expected_worker_id,
+                    AuditSession.lease_expires_at.is_not(None),
+                    AuditSession.lease_expires_at > ts,
+                ]
             )
+        else:
+            conditions.append(AuditSession.worker_id.is_(None))
+
+        stmt = (
+            update(AuditSession).execution_options(synchronize_session=False)
+            .where(*conditions)
             .values(
                 status=AuditSessionStatus.FAILED.value,
                 error_code=safe_code,
-                completed_at=now,
-                updated_at=now,
+                completed_at=ts,
+                updated_at=ts,
             )
         )
-        await db.execute(stmt)
+        res = await db.execute(stmt)
+        if res.rowcount != 1:
+            await db.rollback()
+            raise PersistenceError(
+                "STALE_WORKER_CONFLICT",
+                "Cannot mark audit session failed: worker lease expired, cancelled, or session superseded.",
+            )
         await db.commit()
 
     async def persist_run_results(
@@ -298,6 +327,8 @@ class AuditPersistenceService:
         snapshot_id: str,
         results: Mapping[str, AgentRunResult],
         base_revision: str | None = None,
+        expected_worker_id: str | None = None,
+        now: datetime | None = None,
     ) -> AuditSession:
         """Validate and atomically persist findings, diagnostics, counts, and final session status.
 
@@ -328,10 +359,27 @@ class AuditPersistenceService:
         session = sess_res.scalar_one_or_none()
         if session is None:
             raise PersistenceError("SESSION_NOT_FOUND", "Audit session not found for project and owner.")
+        check_now = _as_utc(now) if now is not None else _utc_now()
         if session.status != AuditSessionStatus.RUNNING.value:
             raise PersistenceError(
                 "SESSION_NOT_RUNNING",
                 f"Cannot persist results into session with status '{session.status}'.",
+            )
+        if expected_worker_id is not None:
+            if (
+                session.worker_id != expected_worker_id
+                or session.lease_expires_at is None
+                or _as_utc(session.lease_expires_at) <= check_now
+                or session.cancel_requested_at is not None
+            ):
+                raise PersistenceError(
+                    "STALE_WORKER_CONFLICT",
+                    "Worker lease is invalid, expired, cancelled, or superseded by another worker.",
+                )
+        elif session.worker_id is not None or session.cancel_requested_at is not None:
+            raise PersistenceError(
+                "STALE_WORKER_CONFLICT",
+                "Session is owned by a worker or has a pending cancellation.",
             )
 
         selected_agents = list(session.selected_agents_json or [])
@@ -347,7 +395,7 @@ class AuditPersistenceService:
             )
 
         try:
-            now = _utc_now()
+            ts = check_now
             validated_findings_all: list[FindingCandidate] = []
             validated_diags_all: list[tuple[str, AgentDiagnostic]] = []
             agent_statuses: dict[str, str] = {}
@@ -423,7 +471,7 @@ class AuditPersistenceService:
                     finding.suggested_fix, max_length=SUGGESTED_FIX_MAX_CHARS, field_name="suggested_fix"
                 )
                 category = _AGENT_CATEGORY_MAP.get(finding.agent_id, "general")
-                first_seen = prior_first_seen.get(fp, now)
+                first_seen = prior_first_seen.get(fp, ts)
 
                 db.add(
                     AuditFinding(
@@ -451,9 +499,9 @@ class AuditPersistenceService:
                         finding_status=FindingStatus.OPEN.value,
                         false_positive_reason=None,
                         first_seen_at=first_seen,
-                        last_seen_at=now,
-                        created_at=now,
-                        updated_at=now,
+                        last_seen_at=ts,
+                        created_at=ts,
+                        updated_at=ts,
                     )
                 )
                 severity_counts[finding.severity.value] = severity_counts.get(finding.severity.value, 0) + 1
@@ -463,7 +511,7 @@ class AuditPersistenceService:
 
             for agent_id, diag in validated_diags_all:
                 safe_msg = _redact_text_strict(
-                    diag.message, max_length=EVIDENCE_MAX_CHARS, field_name="diagnostic_message"
+                    diag.message, max_length=MAX_DIAGNOSTIC_MESSAGE_CHARS, field_name="diagnostic_message"
                 )
                 db.add(
                     AuditDiagnosticRecord(
@@ -475,7 +523,7 @@ class AuditPersistenceService:
                         diagnostic_code=diag.code,
                         safe_message=safe_msg,
                         source_path=diag.source_path,
-                        created_at=now,
+                        created_at=ts,
                     )
                 )
 
@@ -490,21 +538,51 @@ class AuditPersistenceService:
                 final_status = AuditSessionStatus.PARTIALLY_COMPLETED
                 final_error = None
 
-            session.source_revision = base_revision or snapshot_id.split("@snap:", 1)[0]
-            session.snapshot_id = snapshot_id
-            session.agent_statuses_json = agent_statuses
-            session.files_scanned = total_files
-            session.bytes_scanned = total_bytes
-            session.findings_count = len(validated_findings_all)
-            session.summary_json = {
-                "severity_counts": severity_counts,
-                "classification_counts": classification_counts,
-                "diagnostics_count": len(validated_diags_all),
-            }
-            session.status = final_status.value
-            session.error_code = final_error
-            session.completed_at = now
-            session.updated_at = now
+            fence_conditions = [
+                AuditSession.id == session.id,
+                AuditSession.user_id == user_id,
+                AuditSession.project_id == project.id,
+                AuditSession.status == AuditSessionStatus.RUNNING.value,
+                AuditSession.cancel_requested_at.is_(None),
+            ]
+            if expected_worker_id is not None:
+                fence_conditions.extend(
+                    [
+                        AuditSession.worker_id == expected_worker_id,
+                        AuditSession.lease_expires_at.is_not(None),
+                        AuditSession.lease_expires_at > ts,
+                    ]
+                )
+            else:
+                fence_conditions.append(AuditSession.worker_id.is_(None))
+
+            upd_res = await db.execute(
+                update(AuditSession).execution_options(synchronize_session=False)
+                .where(*fence_conditions)
+                .values(
+                    source_revision=base_revision or snapshot_id.split("@snap:", 1)[0],
+                    snapshot_id=snapshot_id,
+                    agent_statuses_json=agent_statuses,
+                    files_scanned=total_files,
+                    bytes_scanned=total_bytes,
+                    findings_count=len(validated_findings_all),
+                    summary_json={
+                        "severity_counts": severity_counts,
+                        "classification_counts": classification_counts,
+                        "diagnostics_count": len(validated_diags_all),
+                    },
+                    status=final_status.value,
+                    error_code=final_error,
+                    completed_at=ts,
+                    updated_at=ts,
+                )
+            )
+            if upd_res.rowcount != 1:
+                await db.rollback()
+                raise PersistenceError(
+                    "STALE_WORKER_CONFLICT",
+                    "Worker lease expired, cancelled, or superseded before persistence commit.",
+                )
 
             await db.commit()
             await db.refresh(session)
@@ -512,22 +590,53 @@ class AuditPersistenceService:
 
         except PersistenceError as exc:
             await db.rollback()
-            await self.mark_session_failed(db, session_id=session_id, user_id=user_id, error_code=exc.code)
+            if exc.code == "STALE_WORKER_CONFLICT":
+                raise
+            try:
+                await self.mark_session_failed(
+                    db,
+                    session_id=session_id,
+                    user_id=user_id,
+                    error_code=exc.code,
+                    expected_worker_id=expected_worker_id,
+                    now=ts,
+                )
+            except PersistenceError as fence_exc:
+                if fence_exc.code != "STALE_WORKER_CONFLICT":
+                    raise
             raise
         except IntegrityError:
             await db.rollback()
-            await self.mark_session_failed(
-                db, session_id=session_id, user_id=user_id, error_code="PERSISTENCE_INTEGRITY_ERROR"
-            )
+            try:
+                await self.mark_session_failed(
+                    db,
+                    session_id=session_id,
+                    user_id=user_id,
+                    error_code="PERSISTENCE_INTEGRITY_ERROR",
+                    expected_worker_id=expected_worker_id,
+                    now=ts,
+                )
+            except PersistenceError as fence_exc:
+                if fence_exc.code != "STALE_WORKER_CONFLICT":
+                    raise
             raise PersistenceError(
                 "PERSISTENCE_INTEGRITY_ERROR",
                 "Database integrity constraint violated during audit persistence.",
             ) from None
         except Exception:
             await db.rollback()
-            await self.mark_session_failed(
-                db, session_id=session_id, user_id=user_id, error_code="PERSISTENCE_FAILED"
-            )
+            try:
+                await self.mark_session_failed(
+                    db,
+                    session_id=session_id,
+                    user_id=user_id,
+                    error_code="PERSISTENCE_FAILED",
+                    expected_worker_id=expected_worker_id,
+                    now=ts,
+                )
+            except PersistenceError as fence_exc:
+                if fence_exc.code != "STALE_WORKER_CONFLICT":
+                    raise
             raise PersistenceError(
                 "PERSISTENCE_FAILED",
                 "Unexpected error during audit persistence; transaction rolled back.",
