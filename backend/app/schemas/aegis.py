@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from enum import StrEnum
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
@@ -194,3 +195,108 @@ class AuditSessionCreateRequest(BaseModel):
     selected_agents: list[str] | None = Field(default=None, min_length=1, max_length=20)
     analysis_mode: AnalysisMode = AnalysisMode.DETERMINISTIC_LOCAL
     budget: AuditBudgetConfig = Field(default_factory=AuditBudgetConfig)
+
+
+class ReportCompletenessStatus(StrEnum):
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    INCOMPLETE = "incomplete"
+
+
+class AuditReportProjectRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: UUID
+    name: str = Field(min_length=1, max_length=160)
+    access_mode: AccessMode
+
+
+class AgentCoverageItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(min_length=1, max_length=64)
+    status: str = Field(min_length=1, max_length=32)
+    findings_count: int = Field(ge=0)
+    diagnostics_count: int = Field(ge=0)
+
+
+class ScanCoverageSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    files_scanned: int = Field(ge=0)
+    bytes_scanned: int = Field(ge=0)
+    total_findings: int = Field(ge=0)
+    total_diagnostics: int = Field(ge=0)
+
+
+class AuditReportSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    severity_counts: dict[str, int]
+    classification_counts: dict[str, int]
+    verification_status_counts: dict[str, int]
+    finding_status_counts: dict[str, int]
+    diagnostic_severity_counts: dict[str, int]
+    verified_findings_count: int = Field(ge=0)
+    unverified_observations_count: int = Field(ge=0)
+
+
+class ReportLimitation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=64)
+    message: str = Field(min_length=1, max_length=500)
+    agent_id: str | None = Field(default=None, max_length=64)
+
+
+class PaginatedFindingsPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AuditFindingResponse]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    offset: int = Field(ge=0)
+    has_more: bool
+
+
+class PaginatedDiagnosticsPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AuditDiagnosticResponse]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    offset: int = Field(ge=0)
+    has_more: bool
+
+
+class ReportGenerationMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    generated_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    attempt_count: int = Field(ge=0)
+
+
+class AuditReportResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    report_schema_version: Literal["1.0.0"] = "1.0.0"
+    session_id: UUID
+    project: AuditReportProjectRef
+    analysis_mode: AnalysisMode
+    source_revision: str | None = None
+    snapshot_id: str | None = None
+    audit_config: dict
+    status: AuditSessionStatus
+    completeness_status: ReportCompletenessStatus
+    error_code: str | None = None
+    selected_agents: list[str]
+    agent_statuses: dict[str, str]
+    agent_coverage: list[AgentCoverageItem]
+    scan_coverage: ScanCoverageSummary
+    summary: AuditReportSummary
+    findings: PaginatedFindingsPage
+    diagnostics: PaginatedDiagnosticsPage
+    limitations: list[ReportLimitation]
+    generation_metadata: ReportGenerationMetadata
