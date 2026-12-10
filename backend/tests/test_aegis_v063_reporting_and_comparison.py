@@ -1435,3 +1435,391 @@ async def _impl_test_b222_limit_exceeded(tmp_path: Path, monkeypatch):
             assert e_lim.value.http_status == 500
     finally:
         await engine.dispose()
+
+
+# =============================================================================
+# Stage B2.2.2 Review Remediation Tests (B222-REV-01..04)
+# =============================================================================
+def test_b222_rev01_filters_multipage_pagination_and_invalid_pagination(tmp_path: Path):
+    asyncio.run(_impl_test_b222_rev01_filters_and_pagination(tmp_path))
+
+
+async def _impl_test_b222_rev01_filters_and_pagination(tmp_path: Path):
+    engine, sf, _ = await _create_migrated_sessionmaker(tmp_path, "b222_rev01_filt.db")
+    svc = AuditComparisonService()
+
+    try:
+        uid, pid = str(uuid.uuid4()), str(uuid.uuid4())
+        s_b, s_t = str(uuid.uuid4()), str(uuid.uuid4())
+        t0 = datetime(2026, 12, 10, 1, 0, 0, tzinfo=timezone.utc)
+        t1, t2 = t0 + timedelta(minutes=5), t0 + timedelta(minutes=10)
+        cfg = AuditBudgetConfig().model_dump()
+
+        async with sf() as db:
+            db.add(User(id=uid, email="rev01f@nexus.local", display_name="Rev01F"))
+            await db.flush()
+            db.add(EngineeringProject(id=pid, user_id=uid, name="FiltProj", root_path=str(tmp_path), created_at=t0, updated_at=t0))
+            await db.flush()
+            db.add_all(
+                [
+                    AuditSession(
+                        id=s_b, project_id=pid, user_id=uid, selected_agents_json=["security_auditor", "code_review"],
+                        audit_config_json=cfg, status=AuditSessionStatus.COMPLETED.value, dedup_key="dk-rf-b",
+                        agent_statuses_json={"security_auditor": "completed", "code_review": "completed"},
+                        started_at=t1, completed_at=t1 + timedelta(seconds=2),
+                    ),
+                    AuditSession(
+                        id=s_t, project_id=pid, user_id=uid, selected_agents_json=["security_auditor", "code_review"],
+                        audit_config_json=cfg, status=AuditSessionStatus.COMPLETED.value, dedup_key="dk-rf-t",
+                        agent_statuses_json={"security_auditor": "completed", "code_review": "completed"},
+                        started_at=t2, completed_at=t2 + timedelta(seconds=2),
+                    ),
+                ]
+            )
+            await db.flush()
+            fp1, fp2 = "1" * 64, "2" * 64
+            # 5 total comparison items across agents, severities, and baseline-only / target-only:
+            # 1) PERSISTENT, CRITICAL, security_auditor (matched)
+            # 2) CHANGED, HIGH, security_auditor (matched, severity LOW -> HIGH)
+            # 3) INCONCLUSIVE, HIGH, security_auditor (baseline-only)
+            # 4) INCONCLUSIVE, HIGH, code_review (target-only)
+            # 5) INCONCLUSIVE, LOW, code_review (target-only)
+            db.add_all(
+                [
+                    _seed_finding(session_id=s_b, project_id=pid, user_id=uid, fingerprint=fp1, agent_name="security_auditor", severity=FindingSeverity.CRITICAL.value, file_path="a.py", line_start=1),
+                    _seed_finding(session_id=s_t, project_id=pid, user_id=uid, fingerprint=fp1, agent_name="security_auditor", severity=FindingSeverity.CRITICAL.value, file_path="a.py", line_start=1),
+                    _seed_finding(session_id=s_b, project_id=pid, user_id=uid, fingerprint=fp2, agent_name="security_auditor", severity=FindingSeverity.LOW.value, file_path="b.py", line_start=2),
+                    _seed_finding(session_id=s_t, project_id=pid, user_id=uid, fingerprint=fp2, agent_name="security_auditor", severity=FindingSeverity.HIGH.value, file_path="b.py", line_start=2),
+                    _seed_finding(session_id=s_b, project_id=pid, user_id=uid, agent_name="security_auditor", severity=FindingSeverity.HIGH.value, file_path="c_base_only.py", line_start=3),
+                    _seed_finding(session_id=s_t, project_id=pid, user_id=uid, agent_name="code_review", severity=FindingSeverity.HIGH.value, file_path="d_tgt_only.py", line_start=4),
+                    _seed_finding(session_id=s_t, project_id=pid, user_id=uid, agent_name="code_review", severity=FindingSeverity.LOW.value, file_path="e_tgt_only.py", line_start=5),
+                ]
+            )
+            await db.commit()
+
+        fixed_gen = datetime(2026, 12, 10, 3, 0, 0, tzinfo=timezone.utc)
+        async with sf() as db:
+            # A1. Independent severity filter (HIGH -> 3 items: 1 CHANGED target, 1 baseline-only, 1 target-only)
+            r_sev = await svc.compare_sessions(
+                db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t,
+                severity=FindingSeverity.HIGH, generated_at=fixed_gen,
+            )
+            assert r_sev.items.total == 3
+            assert len(r_sev.items.items) == 3
+            assert {i.source_path for i in r_sev.items.items} == {"b.py", "c_base_only.py", "d_tgt_only.py"}
+            assert r_sev.summary.total == 5 and r_sev.summary.persistent == 1 and r_sev.summary.changed == 1 and r_sev.summary.inconclusive == 3
+
+            # A2. Independent agent_id filter (code_review -> 2 items)
+            r_ag = await svc.compare_sessions(
+                db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t,
+                agent_id="code_review", generated_at=fixed_gen,
+            )
+            assert r_ag.items.total == 2
+            assert all(i.agent_id == "code_review" for i in r_ag.items.items)
+            assert r_ag.summary.total == 5
+
+            # A3. Combined classification + severity + agent_id filter -> 1 item (c_base_only.py)
+            r_comb = await svc.compare_sessions(
+                db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t,
+                classification=ComparisonClassification.INCONCLUSIVE,
+                severity=FindingSeverity.HIGH,
+                agent_id="security_auditor",
+                generated_at=fixed_gen,
+            )
+            assert r_comb.items.total == 1
+            assert len(r_comb.items.items) == 1
+            assert r_comb.items.items[0].source_path == "c_base_only.py"
+            assert r_comb.items.items[0].baseline_finding is not None and r_comb.items.items[0].target_finding is None
+            assert r_comb.summary.total == 5
+
+            # B. Multi-page pagination across 5 items (limit=2 -> pages at offset 0, 2, 4, and beyond at 10)
+            p1 = await svc.compare_sessions(db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t, limit=2, offset=0, generated_at=fixed_gen)
+            p2 = await svc.compare_sessions(db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t, limit=2, offset=2, generated_at=fixed_gen)
+            p3 = await svc.compare_sessions(db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t, limit=2, offset=4, generated_at=fixed_gen)
+            p_beyond = await svc.compare_sessions(db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t, limit=2, offset=10, generated_at=fixed_gen)
+            p2_repeat = await svc.compare_sessions(db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t, limit=2, offset=2, generated_at=fixed_gen)
+
+            assert p1.items.total == p2.items.total == p3.items.total == p_beyond.items.total == 5
+            assert len(p1.items.items) == 2 and p1.items.has_more is True
+            assert len(p2.items.items) == 2 and p2.items.has_more is True
+            assert len(p3.items.items) == 1 and p3.items.has_more is False
+            assert len(p_beyond.items.items) == 0 and p_beyond.items.has_more is False
+            assert p2.model_dump_json() == p2_repeat.model_dump_json()
+            assert [i.source_path for i in p1.items.items + p2.items.items + p3.items.items] == [
+                "b.py", "a.py", "d_tgt_only.py", "c_base_only.py", "e_tgt_only.py"
+            ]
+            assert p1.summary == p2.summary == p3.summary == p_beyond.summary
+
+            # C. Invalid pagination bounds (limit=0, limit=201, offset=-1)
+            for bad_kwargs in ({"limit": 0}, {"limit": 201}, {"offset": -1}):
+                with pytest.raises(ComparisonError) as e_pag:
+                    await svc.compare_sessions(db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t, **bad_kwargs)
+                assert e_pag.value.code == "INVALID_PAGINATION"
+                assert e_pag.value.http_status == 400
+    finally:
+        await engine.dispose()
+
+
+def test_b222_rev01_fingerprint_mismatch_empty_evidence_and_exclusion_timestamps():
+    """Pure-engine tests for D (FINGERPRINT_IDENTITY_MISMATCH), E (empty evidence), G (exclusion timestamps), and H (failed/cancelled/timed_out)."""
+    engine = AuditComparisonEngine()
+    uid, pid = str(uuid.uuid4()), str(uuid.uuid4())
+    s_b, s_t = str(uuid.uuid4()), str(uuid.uuid4())
+    t0 = datetime(2026, 12, 10, 1, 0, 0, tzinfo=timezone.utc)
+    cfg = AuditBudgetConfig().model_dump()
+
+    def _mk_proj(updated_at):
+        return EngineeringProject(
+            id=pid, user_id=uid, name="PureProj2", root_path="/tmp/x",
+            access_mode=AccessMode.LOCAL_FS.value, created_at=t0, updated_at=updated_at,
+        )
+
+    def _mk_sess(sid, status, started_at, audit_config=None):
+        return AuditSession(
+            id=sid, project_id=pid, user_id=uid, analysis_mode=AnalysisMode.DETERMINISTIC_LOCAL.value,
+            selected_agents_json=["security_auditor"], audit_config_json=cfg if audit_config is None else audit_config,
+            status=status, agent_statuses_json={"security_auditor": "completed"},
+            started_at=started_at, completed_at=(started_at + timedelta(seconds=1)) if started_at else None,
+        )
+
+    # D. FINGERPRINT_IDENTITY_MISMATCH (same fingerprint, different file_path/rule_id)
+    shared_fp = "9" * 64
+    fb_mis = _seed_finding(session_id=s_b, project_id=pid, user_id=uid, fingerprint=shared_fp, rule_id="RULE-A", file_path="a.py", line_start=1)
+    ft_mis = _seed_finding(session_id=s_t, project_id=pid, user_id=uid, fingerprint=shared_fp, rule_id="RULE-B", file_path="b.py", line_start=1)
+
+    # E. Empty normalized evidence (None, "", whitespace-only) on both sides -> never eligible for Tier 2
+    fb_e1 = _seed_finding(session_id=s_b, project_id=pid, user_id=uid, rule_id="SEC-EMPTY", file_path="empty.py", line_start=1, evidence_snippet=None)
+    ft_e1 = _seed_finding(session_id=s_t, project_id=pid, user_id=uid, rule_id="SEC-EMPTY", file_path="empty.py", line_start=2, evidence_snippet="")
+    fb_e2 = _seed_finding(session_id=s_b, project_id=pid, user_id=uid, rule_id="SEC-WS", file_path="ws.py", line_start=1, evidence_snippet="   \t\n  ")
+    ft_e2 = _seed_finding(session_id=s_t, project_id=pid, user_id=uid, rule_id="SEC-WS", file_path="ws.py", line_start=2, evidence_snippet=" ")
+
+    res = engine.compare(
+        AuditComparisonInputs(
+            project=_mk_proj(t0),
+            baseline_session=_mk_sess(s_b, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=1)),
+            target_session=_mk_sess(s_t, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=2)),
+            baseline_findings=[fb_mis, fb_e1, fb_e2],
+            target_findings=[ft_mis, ft_e1, ft_e2],
+            baseline_diagnostics=[],
+            target_diagnostics=[],
+        )
+    )
+    assert res.summary.new == 0 and res.summary.resolved == 0 and res.summary.inconclusive == 6
+    mis_items = [i for i in res.items.items if i.inconclusive_reason == "FINGERPRINT_IDENTITY_MISMATCH"]
+    assert len(mis_items) == 2
+    assert all(i.match_strength == ComparisonMatchStrength.AMBIGUOUS for i in mis_items)
+    empty_items = [i for i in res.items.items if i.source_path in {"empty.py", "ws.py"}]
+    assert len(empty_items) == 4
+    assert all(i.classification == ComparisonClassification.INCONCLUSIVE for i in empty_items)
+    assert all(i.match_strength == ComparisonMatchStrength.NONE for i in empty_items)
+
+    # G. Exclusion timestamp handling (4 cases)
+    # G1: baseline.started_at is None -> UNVERIFIED
+    r_g1 = engine.compare(AuditComparisonInputs(
+        project=_mk_proj(t0),
+        baseline_session=_mk_sess(s_b, AuditSessionStatus.COMPLETED.value, None),
+        target_session=_mk_sess(s_t, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=2)),
+        baseline_findings=[], target_findings=[], baseline_diagnostics=[], target_diagnostics=[],
+    ))
+    assert r_g1.exclusion_config_status == ExclusionConfigEquivalence.UNVERIFIED
+    assert "EXCLUSION_CONFIG_UNVERIFIABLE" in {l.code for l in r_g1.limitations}
+
+    # G2: target.started_at is None -> UNVERIFIED
+    r_g2 = engine.compare(AuditComparisonInputs(
+        project=_mk_proj(t0),
+        baseline_session=_mk_sess(s_b, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=1)),
+        target_session=_mk_sess(s_t, AuditSessionStatus.COMPLETED.value, None),
+        baseline_findings=[], target_findings=[], baseline_diagnostics=[], target_diagnostics=[],
+    ))
+    assert r_g2.exclusion_config_status == ExclusionConfigEquivalence.UNVERIFIED
+    assert "EXCLUSION_CONFIG_UNVERIFIABLE" in {l.code for l in r_g2.limitations}
+
+    # G3: project.updated_at >= min(started_at) (equal boundary) -> UNVERIFIED
+    r_g3 = engine.compare(AuditComparisonInputs(
+        project=_mk_proj(t0 + timedelta(minutes=1)),
+        baseline_session=_mk_sess(s_b, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=1)),
+        target_session=_mk_sess(s_t, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=2)),
+        baseline_findings=[], target_findings=[], baseline_diagnostics=[], target_diagnostics=[],
+    ))
+    assert r_g3.exclusion_config_status == ExclusionConfigEquivalence.UNVERIFIED
+    assert "EXCLUSION_CONFIG_UNVERIFIABLE" in {l.code for l in r_g3.limitations}
+
+    # G4: project.updated_at < min(started_at) -> STABLE
+    r_g4 = engine.compare(AuditComparisonInputs(
+        project=_mk_proj(t0),
+        baseline_session=_mk_sess(s_b, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=1)),
+        target_session=_mk_sess(s_t, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=2)),
+        baseline_findings=[], target_findings=[], baseline_diagnostics=[], target_diagnostics=[],
+    ))
+    assert r_g4.exclusion_config_status == ExclusionConfigEquivalence.STABLE
+    assert "EXCLUSION_CONFIG_UNVERIFIABLE" not in {l.code for l in r_g4.limitations}
+
+    # H. Terminal statuses: failed, cancelled, timed_out preserve positive matches & mark absences INCONCLUSIVE
+    fp_pos = "7" * 64
+    for term_status in (AuditSessionStatus.FAILED.value, AuditSessionStatus.CANCELLED.value, AuditSessionStatus.TIMED_OUT.value):
+        r_term = engine.compare(AuditComparisonInputs(
+            project=_mk_proj(t0),
+            baseline_session=_mk_sess(s_b, AuditSessionStatus.COMPLETED.value, t0 + timedelta(minutes=1)),
+            target_session=_mk_sess(s_t, term_status, t0 + timedelta(minutes=2)),
+            baseline_findings=[
+                _seed_finding(session_id=s_b, project_id=pid, user_id=uid, fingerprint=fp_pos, file_path="pos.py"),
+                _seed_finding(session_id=s_b, project_id=pid, user_id=uid, file_path="unmatched.py"),
+            ],
+            target_findings=[
+                _seed_finding(session_id=s_t, project_id=pid, user_id=uid, fingerprint=fp_pos, file_path="pos.py", severity=FindingSeverity.CRITICAL.value),
+            ],
+            baseline_diagnostics=[], target_diagnostics=[],
+        ))
+        assert r_term.summary.changed == 1
+        assert r_term.summary.inconclusive == 1
+        assert r_term.summary.new == 0 and r_term.summary.resolved == 0
+        unmatched_item = next(i for i in r_term.items.items if i.source_path == "unmatched.py")
+        assert unmatched_item.inconclusive_reason == "TARGET_SESSION_INCOMPLETE"
+
+
+def test_b222_rev01_diagnostic_limit_overflow_fails_closed(tmp_path: Path, monkeypatch):
+    asyncio.run(_impl_test_b222_rev01_diag_limit(tmp_path, monkeypatch))
+
+
+async def _impl_test_b222_rev01_diag_limit(tmp_path: Path, monkeypatch):
+    import app.aegis.comparison as comparison_mod
+
+    engine, sf, _ = await _create_migrated_sessionmaker(tmp_path, "b222_diag_lim.db")
+    svc = AuditComparisonService()
+    monkeypatch.setattr(comparison_mod, "MAX_DIAGNOSTICS_PER_SESSION", 2)
+
+    try:
+        uid, pid = str(uuid.uuid4()), str(uuid.uuid4())
+        s_b, s_t = str(uuid.uuid4()), str(uuid.uuid4())
+        async with sf() as db:
+            db.add(User(id=uid, email="dlim@nexus.local", display_name="DLim"))
+            await db.flush()
+            db.add(EngineeringProject(id=pid, user_id=uid, name="DLimProj", root_path=str(tmp_path)))
+            await db.flush()
+            db.add_all(
+                [
+                    AuditSession(id=s_b, project_id=pid, user_id=uid, status=AuditSessionStatus.COMPLETED.value, dedup_key="dk-dlb"),
+                    AuditSession(id=s_t, project_id=pid, user_id=uid, status=AuditSessionStatus.COMPLETED.value, dedup_key="dk-dlt"),
+                ]
+            )
+            await db.flush()
+            for i in range(3):
+                db.add(_seed_diagnostic(session_id=s_t, project_id=pid, user_id=uid, source_path=f"d{i}.py"))
+            await db.commit()
+
+        async with sf() as db:
+            with pytest.raises(ComparisonError) as e_dlim:
+                await svc.compare_sessions(db, user_id=uid, baseline_session_id=s_b, target_session_id=s_t)
+            assert e_dlim.value.code == "COMPARISON_LIMIT_EXCEEDED"
+            assert e_dlim.value.http_status == 500
+    finally:
+        await engine.dispose()
+
+
+def test_b222_rev02_rev03_rev04_config_paths_and_no_bare_asserts():
+    """Regression tests for B222-REV-02 (empty/malformed/valid configs), B222-REV-03 (path normalization), and B222-REV-04 (explicit errors instead of assert)."""
+    from app.aegis.comparison import _normalize_source_path
+
+    # B222-REV-03: Path normalization unit checks
+    assert _normalize_source_path("") == ""
+    assert _normalize_source_path("   ") == ""
+    assert _normalize_source_path(".") == ""
+    assert _normalize_source_path("./") == ""
+    assert _normalize_source_path("src/app.py") == "src/app.py"
+    assert _normalize_source_path("./src/./app.py") == "src/app.py"
+    # Unsafe traversal stays distinct and uncollapsed (never resolves against FS or collapses to safe path)
+    assert _normalize_source_path("../etc/passwd") == "../etc/passwd"
+    assert _normalize_source_path("src/../secret.py") == "src/../secret.py"
+
+    engine = AuditComparisonEngine()
+    uid, pid = str(uuid.uuid4()), str(uuid.uuid4())
+    s_b, s_t = str(uuid.uuid4()), str(uuid.uuid4())
+    t0 = datetime(2026, 12, 10, 1, 0, 0, tzinfo=timezone.utc)
+    proj = EngineeringProject(
+        id=pid, user_id=uid, name="Rev234Proj", root_path="/tmp/x",
+        access_mode=AccessMode.LOCAL_FS.value, created_at=t0, updated_at=t0,
+    )
+    cfg_valid = AuditBudgetConfig().model_dump()
+    cfg_diff = AuditBudgetConfig(max_files_read=50).model_dump()
+
+    def _run_cfg(b_cfg, t_cfg, b_diags=(), t_diags=()):
+        return engine.compare(
+            AuditComparisonInputs(
+                project=proj,
+                baseline_session=AuditSession(
+                    id=s_b, project_id=pid, user_id=uid, analysis_mode=AnalysisMode.DETERMINISTIC_LOCAL.value,
+                    selected_agents_json=["security_auditor"], audit_config_json=b_cfg,
+                    status=AuditSessionStatus.COMPLETED.value, agent_statuses_json={"security_auditor": "completed"},
+                    started_at=t0 + timedelta(minutes=1), completed_at=t0 + timedelta(minutes=2),
+                ),
+                target_session=AuditSession(
+                    id=s_t, project_id=pid, user_id=uid, analysis_mode=AnalysisMode.DETERMINISTIC_LOCAL.value,
+                    selected_agents_json=["security_auditor"], audit_config_json=t_cfg,
+                    status=AuditSessionStatus.COMPLETED.value, agent_statuses_json={"security_auditor": "completed"},
+                    started_at=t0 + timedelta(minutes=3), completed_at=t0 + timedelta(minutes=4),
+                ),
+                baseline_findings=[_seed_finding(session_id=s_b, project_id=pid, user_id=uid, file_path="u.py")],
+                target_findings=[],
+                baseline_diagnostics=list(b_diags),
+                target_diagnostics=list(t_diags),
+            )
+        )
+
+    # B222-REV-02: Both empty -> incompatible + INCOMPATIBLE_AUDIT_CONFIG on both top-level and item
+    r_empty = _run_cfg({}, {})
+    assert r_empty.config_compatible is False
+    assert "INCOMPATIBLE_AUDIT_CONFIG" in {l.code for l in r_empty.limitations}
+    assert r_empty.items.items[0].inconclusive_reason == "INCOMPATIBLE_AUDIT_CONFIG"
+
+    # B222-REV-02: Malformed configs -> incompatible + INCOMPATIBLE_AUDIT_CONFIG
+    r_mal = _run_cfg("not-a-dict", "not-a-dict")
+    assert r_mal.config_compatible is False
+    assert "INCOMPATIBLE_AUDIT_CONFIG" in {l.code for l in r_mal.limitations}
+    assert r_mal.items.items[0].inconclusive_reason == "INCOMPATIBLE_AUDIT_CONFIG"
+
+    # B222-REV-02: Different valid configs -> incompatible
+    r_diff = _run_cfg(cfg_valid, cfg_diff)
+    assert r_diff.config_compatible is False
+    assert r_diff.items.items[0].inconclusive_reason == "INCOMPATIBLE_AUDIT_CONFIG"
+
+    # B222-REV-02 & B222-REV-03: Valid equal configs + blank/whitespace/None/dot diagnostic path grouping
+    r_ok = _run_cfg(
+        cfg_valid,
+        cfg_valid,
+        b_diags=[
+            _seed_diagnostic(session_id=s_b, project_id=pid, user_id=uid, code="FILE_SKIPPED", source_path=None),
+            _seed_diagnostic(session_id=s_b, project_id=pid, user_id=uid, code="FILE_SKIPPED", source_path="   "),
+            _seed_diagnostic(session_id=s_b, project_id=pid, user_id=uid, code="FILE_SKIPPED", source_path="./src/./x.py"),
+        ],
+        t_diags=[
+            _seed_diagnostic(session_id=s_t, project_id=pid, user_id=uid, code="FILE_SKIPPED", source_path=""),
+            _seed_diagnostic(session_id=s_t, project_id=pid, user_id=uid, code="FILE_SKIPPED", source_path="src/x.py"),
+        ],
+    )
+    r_ok_clean = _run_cfg(cfg_valid, cfg_valid)
+    assert r_ok_clean.config_compatible is True
+    assert "INCOMPATIBLE_AUDIT_CONFIG" not in {l.code for l in r_ok_clean.limitations}
+    assert r_ok_clean.items.items[0].inconclusive_reason == "NO_PER_FILE_MANIFEST"
+
+    assert r_ok.config_compatible is True
+    assert "INCOMPATIBLE_AUDIT_CONFIG" not in {l.code for l in r_ok.limitations}
+    assert r_ok.items.items[0].inconclusive_reason == "TARGET_COVERAGE_DIAGNOSTICS"
+    # None, "", and "   " must group under source_path=None (never "."): 2 baseline + 1 target -> 1 shared, 1 baseline-only
+    blank_grp = next(g for g in r_ok.diagnostics_comparison.groups if g.source_path is None)
+    assert blank_grp.baseline_count == 2 and blank_grp.target_count == 1 and blank_grp.shared_count == 1
+    assert all(g.source_path != "." for g in r_ok.diagnostics_comparison.groups)
+    # "./src/./x.py" and "src/x.py" group together cleanly
+    rel_grp = next(g for g in r_ok.diagnostics_comparison.groups if g.source_path == "src/x.py")
+    assert rel_grp.shared_count == 1
+
+    # B222-REV-04: Explicit ComparisonError (not AssertionError) when required finding ref is missing
+    with pytest.raises(ComparisonError) as e_ref:
+        AuditComparisonEngine._make_unmatched_item(
+            baseline_finding=None,
+            target_finding=None,
+            match_strength=ComparisonMatchStrength.NONE,
+            reason="NO_PER_FILE_MANIFEST",
+            candidate_ids=[],
+        )
+    assert e_ref.value.code == "COMPARISON_DATA_CORRUPTED"
+    assert e_ref.value.http_status == 500

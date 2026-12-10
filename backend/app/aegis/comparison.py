@@ -151,9 +151,14 @@ def _canonical_agent_id(raw: Any, field_name: str) -> str:
 
 def _normalize_source_path(raw_path: str) -> str:
     cleaned = raw_path.replace("\\", "/").strip()
-    if cleaned.startswith("./"):
+    if not cleaned:
+        return ""
+    while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    return str(PurePosixPath(cleaned))
+    if not cleaned:
+        return ""
+    normalized = str(PurePosixPath(cleaned))
+    return "" if normalized == "." else normalized
 
 
 def _normalize_evidence(evidence: str | None) -> str:
@@ -375,7 +380,8 @@ class AuditComparisonEngine:
             )
 
         # Config and mode compatibility (informational + limitation tracking)
-        config_compatible = (b_mode == t_mode) and bool(b_config) and bool(t_config) and (b_config == t_config)
+        configs_compatible = bool(b_config) and bool(t_config) and (b_config == t_config)
+        config_compatible = (b_mode == t_mode) and configs_compatible
         if b_mode != t_mode:
             limitations.append(
                 ReportLimitation(
@@ -383,11 +389,11 @@ class AuditComparisonEngine:
                     message="Baseline and target sessions used different analysis modes.",
                 )
             )
-        if b_config != t_config:
+        if not configs_compatible:
             limitations.append(
                 ReportLimitation(
                     code="INCOMPATIBLE_AUDIT_CONFIG",
-                    message="Baseline and target sessions used different persisted audit budget configurations.",
+                    message="Baseline and target sessions have missing, malformed, or incompatible persisted audit budget configurations.",
                 )
             )
 
@@ -628,7 +634,7 @@ class AuditComparisonEngine:
                 side_agent_statuses=b_statuses,
                 side_cov_diag_agents=b_cov_diag_agents,
                 modes_match=(b_mode == t_mode),
-                configs_match=(b_config == t_config),
+                configs_match=configs_compatible,
                 exclusion_status=exclusion_status,
             )
             comparison_items.append(
@@ -650,7 +656,7 @@ class AuditComparisonEngine:
                 side_agent_statuses=t_statuses,
                 side_cov_diag_agents=t_cov_diag_agents,
                 modes_match=(b_mode == t_mode),
-                configs_match=(b_config == t_config),
+                configs_match=configs_compatible,
                 exclusion_status=exclusion_status,
             )
             comparison_items.append(
@@ -886,7 +892,12 @@ class AuditComparisonEngine:
         candidate_ids: list[UUID],
     ) -> ComparisonFindingItem:
         ref = target_finding or baseline_finding
-        assert ref is not None
+        if ref is None:
+            raise ComparisonError(
+                "COMPARISON_DATA_CORRUPTED",
+                "Comparison item is missing required finding reference.",
+                http_status=500,
+            )
         return _call_safe(
             _construct_model,
             ComparisonFindingItem,
@@ -941,14 +952,24 @@ class AuditComparisonEngine:
     def _effective_severity(item: ComparisonFindingItem) -> FindingSeverity:
         if item.target_finding is not None:
             return item.target_finding.severity
-        assert item.baseline_finding is not None
+        if item.baseline_finding is None:
+            raise ComparisonError(
+                "COMPARISON_DATA_CORRUPTED",
+                "Comparison item is missing required finding reference.",
+                http_status=500,
+            )
         return item.baseline_finding.severity
 
     @classmethod
     def _comparison_item_sort_key(cls, item: ComparisonFindingItem) -> tuple:
         sev = cls._effective_severity(item)
         ref = item.target_finding or item.baseline_finding
-        assert ref is not None
+        if ref is None:
+            raise ComparisonError(
+                "COMPARISON_DATA_CORRUPTED",
+                "Comparison item is missing required finding reference.",
+                http_status=500,
+            )
         return (
             _CLASSIFICATION_RANK[item.classification.value],
             _SEVERITY_RANK[sev.value],
