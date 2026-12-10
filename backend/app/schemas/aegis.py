@@ -300,3 +300,142 @@ class AuditReportResponse(BaseModel):
     diagnostics: PaginatedDiagnosticsPage
     limitations: list[ReportLimitation]
     generation_metadata: ReportGenerationMetadata
+
+
+class ComparisonClassification(StrEnum):
+    NEW = "new"
+    PERSISTENT = "persistent"
+    CHANGED = "changed"
+    RESOLVED = "resolved"
+    INCONCLUSIVE = "inconclusive"
+
+
+class ComparisonMatchStrength(StrEnum):
+    EXACT_FINGERPRINT = "exact_fingerprint"
+    STRUCTURAL_EVIDENCE = "structural_evidence"
+    AMBIGUOUS = "ambiguous"
+    NONE = "none"
+
+
+class ExclusionConfigEquivalence(StrEnum):
+    STABLE = "stable"
+    UNVERIFIED = "unverified"
+
+
+class ComparisonSessionRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: UUID
+    status: AuditSessionStatus
+    analysis_mode: AnalysisMode
+    source_revision: str | None = None
+    snapshot_id: str | None = None
+    files_scanned: int = Field(ge=0)
+    bytes_scanned: int = Field(ge=0)
+    findings_count: int = Field(ge=0)
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class AgentComparisonCoverage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(min_length=1, max_length=64)
+    baseline_status: str = Field(min_length=1, max_length=32)
+    target_status: str = Field(min_length=1, max_length=32)
+    baseline_findings_count: int = Field(ge=0)
+    target_findings_count: int = Field(ge=0)
+    limitation_codes: list[str]
+
+
+class ComparisonFindingItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    classification: ComparisonClassification
+    match_strength: ComparisonMatchStrength
+    agent_id: str = Field(min_length=1, max_length=64)
+    rule_id: str = Field(min_length=1, max_length=128)
+    source_path: str = Field(min_length=1, max_length=1024)
+    baseline_finding: AuditFindingResponse | None = None
+    target_finding: AuditFindingResponse | None = None
+    technical_changed_fields: list[str]
+    metadata_changed_fields: list[str]
+    triage_changed: bool
+    baseline_finding_status: FindingStatus | None = None
+    target_finding_status: FindingStatus | None = None
+    inconclusive_reason: str | None = Field(default=None, max_length=64)
+    candidate_finding_ids: list[UUID]
+
+
+class DiagnosticComparisonPair(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    baseline_diagnostic: AuditDiagnosticResponse
+    target_diagnostic: AuditDiagnosticResponse
+
+
+class DiagnosticComparisonGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(min_length=1, max_length=64)
+    diagnostic_code: str = Field(min_length=1, max_length=64)
+    diagnostic_severity: DiagnosticSeverity
+    source_path: str | None = Field(default=None, max_length=1024)
+    baseline_count: int = Field(ge=0)
+    target_count: int = Field(ge=0)
+    shared_count: int = Field(ge=0)
+    only_in_baseline_count: int = Field(ge=0)
+    only_in_target_count: int = Field(ge=0)
+
+
+class DiagnosticComparisonSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    only_in_baseline_count: int = Field(ge=0)
+    only_in_target_count: int = Field(ge=0)
+    present_in_both_count: int = Field(ge=0)
+    groups: list[DiagnosticComparisonGroup]
+    only_in_baseline: list[AuditDiagnosticResponse]
+    only_in_target: list[AuditDiagnosticResponse]
+    present_in_both: list[DiagnosticComparisonPair]
+
+
+class ComparisonSummaryCounts(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new: int = Field(ge=0)
+    persistent: int = Field(ge=0)
+    changed: int = Field(ge=0)
+    resolved: int = Field(ge=0)
+    inconclusive: int = Field(ge=0)
+    total: int = Field(ge=0)
+    triage_changed_count: int = Field(ge=0)
+
+
+class PaginatedComparisonItemsPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ComparisonFindingItem]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    offset: int = Field(ge=0)
+    has_more: bool
+
+
+class AuditComparisonResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comparison_schema_version: Literal["1.0.0"] = "1.0.0"
+    project: AuditReportProjectRef
+    baseline_session: ComparisonSessionRef
+    target_session: ComparisonSessionRef
+    revision_changed: bool
+    snapshot_changed: bool
+    config_compatible: bool
+    exclusion_config_status: ExclusionConfigEquivalence
+    agent_coverage_diff: list[AgentComparisonCoverage]
+    summary: ComparisonSummaryCounts
+    items: PaginatedComparisonItemsPage
+    diagnostics_comparison: DiagnosticComparisonSummary
+    limitations: list[ReportLimitation]
+    generated_at: datetime
